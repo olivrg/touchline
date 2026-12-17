@@ -237,6 +237,7 @@ export default function CommandCentre() {
           <span title={telemetry?.reason} className={`rounded border px-2 py-1 ${telemetry?.state === "ok" ? "border-emerald-600 text-emerald-300" : "border-amber-600 text-amber-300"}`}>
             Langfuse: {telemetry?.state === "ok" ? "tracing" : telemetry?.state === "disabled" ? "off (degraded)" : telemetry?.state ?? "…"}
           </span>
+          {telemetry?.session_url_template && session && <a href={telemetry.session_url_template.replace("{session_id}", session)} target="_blank" rel="noreferrer" className="rounded border border-sky-700 px-2 py-1 text-sky-300 hover:bg-sky-500/10">Langfuse session ↗</a>}
           <button onClick={() => setShowInspector((v) => !v)} className="rounded border border-yellow-600/60 px-2 py-1 text-yellow-300 hover:bg-yellow-500/10">ClickHouse Inspector</button>
           <button onClick={newSession} className="rounded border border-slate-700 px-2 py-1 text-slate-400 hover:bg-slate-800">New session</button>
         </div>

@@ -20,5 +20,5 @@ with urllib.request.urlopen(req, timeout=600) as r:
             print(f"  {'ERR ' if e['is_error'] else 'OK  '}{e['name']} {e.get('result_id') or ''} {e['ms']}ms {s[:300] if e['is_error'] else len(s)}")
         elif k == "ledger":
             en = e["entry"]; print(f"  LEDGER {en['entry_id']} v{en['version']} {en['kind']} {en['status']} [{en['confidence']}] {en['team']}: {en['title']}\n     {en['statement']}")
-        elif k == "done": print(f"DONE {e['stop_reason']} audit={e.get('audit')} {e['ms']/1000:.0f}s usage={e['usage']}\nBRIEFING: {text.strip() or e['final_text']}")
+        elif k == "done": print(f"DONE {e['stop_reason']} audit={e.get('audit')} obs={e.get('observability')} rejections={e.get('validation')} reassess={[(r['entry_id'],r['verdict']) for r in e.get('reassessments',[])]} {e['ms']/1000:.0f}s usage={e['usage']}\nBRIEFING: {text.strip() or e['final_text']}")
         elif k == "error": print("ERROR", e["message"])

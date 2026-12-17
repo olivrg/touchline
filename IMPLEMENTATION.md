@@ -13,9 +13,19 @@ Demo match: **UEFA Euro 2024 Final, Spain 2–1 England** (StatsBomb `match_id 3
 | 3. Agent (Investigate, Recommend, Reassess) | Done, backend only |
 | 4. Command centre UI | **Working** (16:35): replay, autonomous mode, live trace, ledger with history, evidence pitch, ask box, observability, ClickHouse Inspector |
 | 5. Ship | Not started |
-| E. Langfuse accountability (P0) | **Implemented, not yet verified**: waiting for Langfuse keys in `.env.local`; degraded state verified |
+| E. Langfuse accountability (P0) | **Verified via the Langfuse API (16:52)**; visual dashboard check by Oli pending |
 | F. ClickHouse showcase (P0) | **Working**: Inspector (real counts, `system.query_log` timings, runs), evidence drill-down, 360 freeze frames. Cloud not provided; local Docker |
 | G. Sponsor demonstration | Script in `DEMO.md`; rehearsal pending |
+
+## Langfuse verification (16:52, Langfuse Cloud EU, project "Touchline")
+
+Verified through the Langfuse public API (`/api/public/v2/observations`, `/api/public/v3/scores`; the v1 trace and v2 score endpoints were removed by Langfuse Cloud on 2026-11-16):
+- Session `lf-verify-1`, three real investigations: 25:00 (trace `f93d35ef…`, 53 observations), 55:57 reassessment (`36bb5dd9…`, 49), and a manual question (`9329bfad…`, 43). Observation types: AGENT root, GENERATION per Claude call (model, usage incl. cache read/write, cost computed by Langfuse), TOOL per tool call, RETRIEVER per ClickHouse query, GUARDRAIL per evidence check, SPAN for ledger writes and the briefing.
+- Cross-investigation link: the 55:57 run withdrew `L-9776-2` and revised `L-9776-1`; the original trace now carries `later_reassessment` scores (revised, withdrawn), the reassessment trace carries `reassessment_verdict` scores, and its metadata lists the preceding runs and traces.
+- Scores per trace: `briefing_numeric_audit_coverage`, `evidence_guard_rejections`, `tool_success_rate`.
+- Langfuse surfaced two real issues, both fixed: duplicate generations (the Anthropic SDK emits its own OpenTelemetry spans; now only Langfuse observations are exported) and a `pass_network` SQL alias bug (logged as a tool WARNING, 0.91 tool success rate on the first trace).
+- Degraded mode verified earlier: with no keys the UI shows "off (degraded)" and investigations complete.
+- Config note: `LANGFUSE_PUBLIC_KEY` should be the `pk-lf-…` key; the code ignores an invalid `LANGFUSE_PROJECT_ID` and resolves the project from the API.
 
 ## Checkpoint 2 progress (16:35)
 

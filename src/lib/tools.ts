@@ -258,8 +258,8 @@ async function passNetwork(ctx: ToolContext, input: { team: string; min_passes?:
        WHERE match_id = {m:UInt32} AND t > {from:Float64} AND t <= {to:Float64} AND team = {team:String}
          AND type = 'Pass' AND outcome = 'Complete' AND pass_recipient != ''
        GROUP BY passer, recipient HAVING n >= {min:UInt32} ORDER BY n DESC LIMIT 25`, p),
-    query<{ player: string; x: number; y: number; n: number }>(
-      `SELECT player, round(avg(x), 1) AS x, round(avg(y), 1) AS y, count() AS n FROM events
+    query<{ player: string; ax: number; ay: number; n: number }>(
+      `SELECT player, round(avg(x), 1) AS ax, round(avg(y), 1) AS ay, count() AS n FROM events
        WHERE match_id = {m:UInt32} AND t > {from:Float64} AND t <= {to:Float64} AND team = {team:String}
          AND type IN ('Pass', 'Ball Receipt*', 'Carry') AND x IS NOT NULL AND player != ''
        GROUP BY player ORDER BY n DESC LIMIT 14`, p),
@@ -272,7 +272,7 @@ async function passNetwork(ctx: ToolContext, input: { team: string; min_passes?:
   return {
     team: input.team, window: w.label, from_t: w.from, to_t: w.to,
     edges: edges.map((e) => ({ passer: nick(ctx, e.passer), recipient: nick(ctx, e.recipient), completed_passes: Number(e.n) })),
-    nodes: nodes.map((n) => ({ player: nick(ctx, n.player), avg_x: Number(n.x), avg_y: Number(n.y), involvements: Number(n.n) })),
+    nodes: nodes.map((n) => ({ player: nick(ctx, n.player), avg_x: Number(n.ax), avg_y: Number(n.ay), involvements: Number(n.n) })),
     by_position_group: groups.map((g) => ({ group: g.grp, passes: Number(g.passes), completed: Number(g.completed), received: Number(g.received) })),
   };
 }

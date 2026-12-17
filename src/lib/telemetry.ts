@@ -3,7 +3,7 @@
  * investigations still run and the UI shows a degraded observability state. Keys never leave the server.
  */
 import { NodeSDK } from "@opentelemetry/sdk-node";
-import { LangfuseSpanProcessor } from "@langfuse/otel";
+import { isLangfuseSpan, LangfuseSpanProcessor } from "@langfuse/otel";
 import { LangfuseClient } from "@langfuse/client";
 
 type State = {
@@ -31,10 +31,18 @@ export function startTelemetry(): State {
     return g.__touchlineTelemetry;
   }
   try {
-    const processor = new LangfuseSpanProcessor({ publicKey, secretKey, baseUrl, mask: ({ data }) => redact(typeof data === "string" ? data : JSON.stringify(data)) });
-    new NodeSDK({ spanProcessors: [processor] }).start();
+    const processor = new LangfuseSpanProcessor({
+      publicKey, secretKey, baseUrl,
+      mask: ({ data }) => redact(typeof data === "string" ? data : JSON.stringify(data)),
+      // Export only Touchline's own Langfuse observations. The Anthropic SDK also emits OpenTelemetry spans for each
+      // messages call; exporting both would duplicate every generation.
+      shouldExportSpan: ({ otelSpan }) => isLangfuseSpan(otelSpan),
+    });
+    new NodeSDK({ spanProcessors: [processor], resourceDetectors: [] }).start();
     const client = new LangfuseClient({ publicKey, secretKey, baseUrl });
-    g.__touchlineTelemetry = { enabled: true, reason: "ok", baseUrl, projectId: process.env.LANGFUSE_PROJECT_ID, processor, client };
+    // Only trust LANGFUSE_PROJECT_ID if it looks like a Langfuse project id; otherwise traceUrl() asks the API.
+    const pid = process.env.LANGFUSE_PROJECT_ID;
+    g.__touchlineTelemetry = { enabled: true, reason: "ok", baseUrl, projectId: pid && /^c[a-z0-9]{20,}$/.test(pid) ? pid : undefined, processor, client };
   } catch (err) {
     g.__touchlineTelemetry = { enabled: false, reason: `Langfuse failed to start: ${err instanceof Error ? err.message : String(err)}` };
   }
