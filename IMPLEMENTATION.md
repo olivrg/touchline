@@ -1,21 +1,21 @@
 # Implementation status
 
-**Checkpoint 1 · 17 Dec 2026, ~16:10 GMT.** **Revised deadline 18:00 GMT; build stops 17:35** (25-minute rehearsal and submission buffer).
+**Final status · 17 Dec 2026, ~17:22 GMT. Feature freeze in effect** (product features frozen; only Langfuse evaluator/alert verification remains). Deadline 18:00 GMT. Localhost-only prototype.
 
 **Mandatory sponsor priorities (from 16:20):** Anthropic = intelligence, ClickHouse = analytical memory, Langfuse = accountability. Order: (1) command centre UI, (2) autonomous investigation and reassessment, (3) Langfuse tracing verified in the dashboard, (4) ClickHouse Inspector and evidence inspection (Cloud not provided: local Docker, eligibility being confirmed by Oli), (5) monitoring and focused analytical fixes, (6) latency, (7) rehearse the sponsor demo.
 Demo match: **UEFA Euro 2024 Final, Spain 2–1 England** (StatsBomb `match_id 3943043`).
 
 | Stage | Status |
 |---|---|
-| 0. Unblock (credentials, ClickHouse, git) | Done. Langfuse not set up |
+| 0. Unblock (credentials, ClickHouse, git) | Done |
 | 1. Data | Done |
 | 2. Replay clock and detection (Observe) | Done |
-| 3. Agent (Investigate, Recommend, Reassess) | Done, backend only |
+| 3. Agent (Investigate, Recommend, Reassess) | Done |
 | 4. Command centre UI | **Working** (16:35): replay, autonomous mode, live trace, ledger with history, evidence pitch, ask box, observability, ClickHouse Inspector |
-| 5. Ship | Not started |
-| E. Langfuse accountability (P0) | **Verified via the Langfuse API (16:52)**; visual dashboard check by Oli pending |
+| 5. Ship | Pushed to GitHub at each checkpoint; final submission by Oli |
+| E. Langfuse accountability (P0) | **Tracing and deterministic scores verified via the Langfuse API.** LLM-as-a-judge evaluators and alerts: configured by Oli in the dashboard; judge-score arrival to be verified |
 | F. ClickHouse showcase (P0) | **Working**: refreshable materialised view + Tactical Momentum chart, native JSON explorer, Inspector (counts, `system.query_log`, MV status), evidence drill-down, 360 freeze frames. Cloud not provided; local Docker |
-| G. Sponsor demonstration | Script in `DEMO.md`; rehearsal pending |
+| G. Sponsor demonstration | Rehearsed in a fresh session (17:14); two-minute script in `DEMO.md`; submission text in `SUBMISSION.md` |
 
 ## Checkpoint 3 (17:15): ClickHouse showcase, evaluation scores, Fast mode
 
@@ -126,13 +126,14 @@ Key files: `src/lib/{metrics,detect,tools,agent,ledger,match,clickhouse}.ts`, `s
 - `pnpm-workspace.yaml` contains a pnpm 11 `allowBuilds` placeholder for esbuild; a fresh `pnpm install` may prompt to approve it.
 - Only one match is loaded; ingest accepts other StatsBomb matches, but detector thresholds would need retuning.
 
-## Remaining plan (to 17:45)
+## Final verification (17:20)
 
-1. **UI (~60–75 min):** three-column command centre with the pitch as the centrepiece; investigation trace streamed live; ledger with reinforce/revise/withdraw history; ask box. Replay pauses while an investigation runs; jump buttons for key moments.
-2. **Rehearse (~15 min):** fresh session, demo path 25:00 → 47:57 → 57:57 → 72:57 → false-premise question.
-3. **If time:** Langfuse, ClickHouse Cloud, lower effort for faster checkpoint runs.
-4. **Submit** the repo link by 17:45.
+- Saved sessions intact: `demo-final-1` (hypothesis `L-799e-1` created 20:00 → reinforced 25:00 → withdrawn 35:00; `L-2787-1` revised at 35:00), `perf-low-1`, `lf-verify-1`.
+- All 50 evidence references across these sessions resolve to stored ClickHouse results (`/api/evidence`); every ledger version's `trace_id` exists in Langfuse (22–53 observations each).
+- Rewind: `demo-final-1` at t=1300 shows only v1 of `L-799e-1`. Reset: a new session returns an empty ledger.
+- Measured tool latencies across saved sessions: 11–186 ms. Fast investigations 16–22 s.
+- Not observed: number-guard rejections in a Langfuse-traced run (0 in 10 traced runs; rejections occurred only in early untraced runs). Langfuse unreachable-at-runtime path not exercised (keys-absent path verified).
 
 ## Demo readiness
 
-**Not demo-ready yet.** The backend works and is verified, but there is no UI; today it can only be shown through scripts and raw API output. The UI is the critical path, and judges will mostly see it. The main live risks are investigation latency and network or API availability in the venue.
+**Ready for a localhost demo.** Use the pre-run session `demo-final-1` and a single live Fast question (about 20 s); see DEMO.md. Risks: venue network (Claude and Langfuse calls), a live answer differing from rehearsal, and LLM-as-a-judge scores depending on dashboard setup. If Claude is unreachable, the saved sessions still show the full detect → investigate → reassess story with evidence and trace links.
