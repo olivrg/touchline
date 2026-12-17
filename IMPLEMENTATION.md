@@ -1,0 +1,82 @@
+# Implementation status
+
+**Checkpoint 1 · 17 Dec 2026, ~16:10 GMT.** Pens down 17:45 GMT.
+Demo match: **UEFA Euro 2024 Final, Spain 2–1 England** (StatsBomb `match_id 3943043`).
+
+| Stage | Status |
+|---|---|
+| 0. Unblock (credentials, ClickHouse, git) | Done. Langfuse not set up |
+| 1. Data | Done |
+| 2. Replay clock and detection (Observe) | Done |
+| 3. Agent (Investigate, Recommend, Reassess) | Done, backend only |
+| 4. Command centre UI | **Not started** (`src/app/page.tsx` is still the Next.js placeholder) |
+| 5. Ship | Not started |
+
+## What works end to end (backend, via API and scripts)
+
+1. `pnpm ingest` downloads one StatsBomb match, loads 5 ClickHouse tables, and verifies row counts against the source.
+2. `GET /api/state?t=` returns, for any replay time: score, last 80 events, detected facts and observations, last-10-minute and match-to-date metrics, and a 5-minute series. Reads nothing after `t`.
+3. `POST /api/investigate` runs one Claude investigation at time `t` and streams it as SSE: summarised thinking, tool calls and results, ledger writes, final briefing and a number audit.
+4. Ledger writes persist in ClickHouse; `GET /api/ledger` returns entries with version history as visible at `t`. Rewinding the clock hides later versions.
+
+## Tests run at this checkpoint (actual results)
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | 0 errors |
+| `eslint .` | 0 problems (exit 0) |
+| `pnpm build` (production) | Succeeds; routes `/`, `/api/state`, `/api/ledger`, `/api/investigate` |
+| Ingest row counts vs source JSON | events 3,304 · freeze-frame players 47,480 · frames 2,882 · lineups 50 · matches 1: all match |
+| Data spot checks | Goals Williams 46', Palmer 72', Oyarzabal 85'; xG Spain 1.79, England 0.73; pass completion 87.5% / 78.6% |
+| `pnpm check:detect` (leakage invariant) | Pass: detection at clock *c* equals full-match detection truncated at *c*, at 43 clock points. Found and fixed one boundary leak in possession time during development |
+| `/api/state` at t = 0, 1500, 2822.7, 4350, end, 99999 | HTTP 200, 20–110 ms; no event or observation after the clock in any response; score correct at each time; t beyond the end is clamped |
+| `/api/ledger` rewind | Session `test-1` at t=3480: 5 entries (up to v3). At t=1600: 2 entries at v1 only |
+| Live agent run, 25:00 | 36 s, 9 tool calls, 1 hypothesis + 1 recommendation written |
+| Live agent run, 55:57, same session | 65 s, 14 tool calls; reinforced one entry, revised another; 3 ledger writes rejected by the number guard for uncited numbers, which the agent then corrected by citing the right result; questioned a detector observation that straddled half-time |
+| Live agent run, false-premise question ("Why has England's high press taken over…") | 28 s, 8 tool calls; rejected the premise with evidence; briefing audit 7/7 numbers traced |
+
+No unit-test framework is set up; the checks above are scripts and manual API calls.
+
+## Architecture and integrations
+
+- **Next.js 16.5 App Router + TypeScript**, Tailwind 4, shadcn/ui (components installed, not yet used). One app; route handlers are the backend.
+- **ClickHouse 26.11**, local Docker container `touchline-ch`, via `@clickhouse/client`. Tables: `matches`, `events`, `freeze_frames`, `frame_areas`, `lineups` (data); `ledger` (append-only, session-scoped); `agent_steps`, `agent_runs` (agent trace). Metrics are SQL aggregations with a window function for possession time.
+- **Anthropic TypeScript SDK 1.21**, `claude-opus-5-5`, Messages API with a manual tool loop (`client.beta.messages.stream`), adaptive thinking with summarised display, effort `medium`, automatic prompt caching, server-side refusal fallback (`fallbacks: "default"`). Credentials: local `ant auth login` profile; nothing in the repo.
+- **Clock safety:** the model never chooses the clock. Tools clamp every window to it in code; ledger reads hide versions written after it.
+- **Number guard:** a ledger write is rejected unless every number in it appears in a result it cites. The final briefing is audited the same way and flagged, not blocked.
+- **Langfuse:** not integrated.
+
+Key files: `src/lib/{metrics,detect,tools,agent,ledger,match,clickhouse}.ts`, `src/app/api/*/route.ts`, `db/schema.sql`, `scripts/`.
+
+## Outstanding
+
+- [ ] **Command centre UI (step 4):** replay clock and controls, event stream, pitch with evidence overlays from tool results, ledger panel with kind badges and version history, live investigation trace, "Investigate this" box, provenance label, audit badge.
+- [ ] Automatic investigation at detector checkpoints during replay (currently triggered by an API call).
+- [ ] Langfuse tracing (optional; ClickHouse already holds a full trace).
+- [ ] ClickHouse Cloud (optional; environment change only).
+- [ ] Demo rehearsal and submission.
+
+## Known bugs, limitations and technical debt
+
+- **Model prior knowledge:** Opus may know how this real match ended. The prompt forbids using it but cannot guarantee it. One run recommended bringing on Watkins, which England did in reality; we can't tell whether that came from the data or from memory.
+- **Latency:** 28–65 s per investigation, so the demo replay must pause or move slowly while the agent works.
+- **Detector:** thresholds were tuned on this one match. Its 10-minute windows can straddle half-time, which can produce misleading observations (the agent caught one). Defensive-height metric is noisy. PPDA was dropped as too noisy for 10-minute windows.
+- **Number guard limits:** it checks that a number exists in a cited result, not that it is attached to the right metric; integers ≤ 12 and minute marks (70') are exempt; matching allows rounding, so a coincidental match is possible.
+- **Possession share** is approximated from gaps between events (capped at 15 s), not from tracking data.
+- **Bench list** in `match_context` comes from the StatsBomb lineup file (the matchday squad), with no availability information.
+- **API routes** have no authentication and trust the client's `session_id`; local use only.
+- **Trace logging** to `agent_steps` / `agent_runs` is fire-and-forget; insert errors are swallowed.
+- **Credentials:** the `ant` sign-in token expires at 23:36 GMT; a deployed URL would need `ANTHROPIC_API_KEY`.
+- `pnpm-workspace.yaml` contains a pnpm 11 `allowBuilds` placeholder for esbuild; a fresh `pnpm install` may prompt to approve it.
+- Only one match is loaded; ingest accepts other StatsBomb matches, but detector thresholds would need retuning.
+
+## Remaining plan (to 17:45)
+
+1. **UI (~60–75 min):** three-column command centre with the pitch as the centrepiece; investigation trace streamed live; ledger with reinforce/revise/withdraw history; ask box. Replay pauses while an investigation runs; jump buttons for key moments.
+2. **Rehearse (~15 min):** fresh session, demo path 25:00 → 47:57 → 57:57 → 72:57 → false-premise question.
+3. **If time:** Langfuse, ClickHouse Cloud, lower effort for faster checkpoint runs.
+4. **Submit** the repo link by 17:45.
+
+## Demo readiness
+
+**Not demo-ready yet.** The backend works and is verified, but there is no UI; today it can only be shown through scripts and raw API output. The UI is the critical path, and judges will mostly see it. The main live risks are investigation latency and network or API availability in the venue.
