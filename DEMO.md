@@ -23,7 +23,9 @@ Data: StatsBomb open data, UEFA Euro 2024 Final (Spain v England), replayed hist
 
 Measured: Fast mode (default) investigations take 16–21 s; medium effort 36–41 s. Verified traces (session `lf-verify-1`): [25:00 investigation](https://cloud.langfuse.com/project/cmxrsf5y40285ad0jr7rcvkgp/traces/f93d35ef6c0ba767026ad92e48ec984d), [55:57 reassessment](https://cloud.langfuse.com/project/cmxrsf5y40285ad0jr7rcvkgp/traces/36bb5dd9dc26212023f7a592427f637b) (withdrew one entry, revised another).
 
-Contingency: open `localhost:3000/?session=perf-low-1` (saved Fast-mode run, 20:00 hypothesis revised at 25:00) or `?session=lf-verify-1` (traced 25:00 → 55:57 sequence).
+**Final rehearsal (17:14, fresh session `demo-final-1`, Fast mode, autonomous ×240 from kick-off):** paused itself at 20:00 → [investigation, 16.5 s, 3 tool calls](https://cloud.langfuse.com/project/cmxrsf5y40285ad0jr7rcvkgp/traces/cb8f8eff87868231e6e5b1555e39ec7e); paused at 25:00 → [investigation + reassessment, 22.5 s, 5 tool calls](https://cloud.langfuse.com/project/cmxrsf5y40285ad0jr7rcvkgp/traces/6289555500bc71e5335b2aa2af04bb39) that **reinforced** the 20:00 hypothesis against its monitoring criteria; 35:00 → 21.3 s. All exported to Langfuse with the five deterministic scores (numerical_traceability, evidence_reference_validity, temporal_integrity, validation_rejections, tool_success_rate) and reassessment_verdict / later_reassessment; briefing numbers 10/10 traced. [Session view](https://cloud.langfuse.com/project/cmxrsf5y40285ad0jr7rcvkgp/sessions/demo-final-1). LLM-as-a-judge scores: pending Langfuse evaluator setup.
+
+Contingency: open `localhost:3000/?session=demo-final-1` (this rehearsal), `?session=perf-low-1` (saved Fast-mode run, 20:00 hypothesis revised at 25:00) or `?session=lf-verify-1` (traced 25:00 → 55:57 sequence).
 
 Even in Fast mode, an autonomous step takes 16–21 s, so for a two-minute slot, run steps 1–5 shortly before the judges arrive and show their traces, then do step 6 live (about 30 s).
 

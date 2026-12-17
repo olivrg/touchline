@@ -44,6 +44,8 @@ Fast keeps the demo arc (detect → hypothesis → revised at 25:00); untick **F
 
 **Checks (17:13):** tsc 0 errors, eslint 0 problems, `check:detect` passes, production build succeeds, re-ingest verified.
 
+**Final rehearsal (17:14, session `demo-final-1`, browser):** autonomous Fast runs at 20:00 (16.5 s), 25:00 (22.5 s, reinforced the 20:00 hypothesis) and 35:00 (21.3 s); all exported to Langfuse with deterministic scores; Tactical Momentum markers, monitoring criteria and per-version trace links visible. Judge scores and alerts: awaiting Oli's dashboard setup, then to be verified.
+
 ## Langfuse verification (16:52, Langfuse Cloud EU, project "Touchline")
 
 Verified through the Langfuse public API (`/api/public/v2/observations`, `/api/public/v3/scores`; the v1 trace and v2 score endpoints were removed by Langfuse Cloud on 2026-11-16):
