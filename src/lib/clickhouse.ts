@@ -42,6 +42,12 @@ async function run<T>(sql: string, params: Record<string, unknown>) {
   return { rows, ms: Math.round(performance.now() - t0), summary };
 }
 
+/** Query with measured wall time and ClickHouse's own read statistics (for the Inspector). */
+export async function queryWithStats<T>(sql: string, params: Record<string, unknown> = {}) {
+  const r = await run<T>(sql, params);
+  return { rows: r.rows, ms: r.ms, read_rows: Number(r.summary.read_rows ?? 0), read_bytes: Number(r.summary.read_bytes ?? 0), sql: compact(sql) };
+}
+
 export async function query<T>(sql: string, params: Record<string, unknown> = {}): Promise<T[]> {
   const scope = investigationScope.getStore();
   if (!scope) return (await run<T>(sql, params)).rows;

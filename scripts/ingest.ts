@@ -186,6 +186,11 @@ async function main() {
   await insert("freeze_frames", ffRows);
   await insert("frame_areas", areaRows);
   await insert("lineups", lineupRows);
+  // Native JSON companion table and the refreshable materialised view (refresh replaces its target, so no duplicates).
+  await ch.command({ query: `DELETE FROM touchline.event_docs WHERE match_id = ${MATCH_ID}` }).catch(() => {});
+  await ch.command({ query: `INSERT INTO touchline.event_docs SELECT match_id, event_id, t, type, team, CAST(raw, 'JSON') FROM touchline.events WHERE match_id = ${MATCH_ID}` });
+  await ch.command({ query: "SYSTEM REFRESH VIEW touchline.team_buckets_5m_mv" });
+  await ch.command({ query: "SYSTEM WAIT VIEW touchline.team_buckets_5m_mv" });
 
   // Verify against source.
   const count = async (table: string) => {
@@ -194,6 +199,7 @@ async function main() {
   };
   const expected: Record<string, number> = {
     events: events.length,
+    event_docs: events.length,
     freeze_frames: ffRows.length,
     frame_areas: areaRows.length,
     lineups: lineupRows.length,

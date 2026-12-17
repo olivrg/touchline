@@ -181,3 +181,65 @@ ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS langfuse_status String
 ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS validation_rejections UInt16 DEFAULT 0;
 ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS audit_checked UInt16 DEFAULT 0;
 ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS audit_traced UInt16 DEFAULT 0;
+
+-- ClickHouse showcase (checkpoint 3) ---------------------------------------------------------------
+
+-- Native JSON: the heterogeneous StatsBomb event documents, typed as JSON for nested path queries.
+-- Additive companion to events.raw (String), which existing code keeps using. Repopulated by `pnpm ingest`.
+CREATE TABLE IF NOT EXISTS touchline.event_docs
+(
+    match_id UInt32,
+    event_id String,
+    t Float64,
+    type LowCardinality(String),
+    team LowCardinality(String),
+    doc JSON
+)
+ENGINE = MergeTree
+ORDER BY (match_id, t, event_id);
+
+-- Materialised tactical aggregates: per match, team and 5-minute elapsed-play bucket.
+-- Refreshable materialised view: each refresh atomically replaces the target table, so re-ingestion never duplicates.
+-- Holds whole-match history, so readers must only expose buckets with bucket_end <= replay clock.
+CREATE TABLE IF NOT EXISTS touchline.team_buckets_5m
+(
+    match_id UInt32,
+    team LowCardinality(String),
+    bucket UInt32,
+    bucket_start UInt32,
+    bucket_end UInt32,
+    passes UInt64,
+    passes_completed UInt64,
+    final_third_passes UInt64,
+    progressive_actions UInt64,
+    shots UInt64,
+    xg Float64,
+    goals UInt64,
+    pressures UInt64,
+    pressures_opp_half UInt64,
+    high_regains UInt64
+)
+ENGINE = MergeTree
+ORDER BY (match_id, team, bucket);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS touchline.team_buckets_5m_mv
+REFRESH EVERY 1 MINUTE TO touchline.team_buckets_5m
+AS SELECT
+    match_id,
+    team,
+    intDiv(toUInt32(t), 300) AS bucket,
+    bucket * 300 AS bucket_start,
+    (bucket + 1) * 300 AS bucket_end,
+    countIf(type = 'Pass') AS passes,
+    countIf(type = 'Pass' AND outcome = 'Complete') AS passes_completed,
+    countIf(type = 'Pass' AND end_x >= 80) AS final_third_passes,
+    countIf((type = 'Pass' AND outcome = 'Complete' OR type = 'Carry') AND end_x - x >= 10 AND end_x >= 60) AS progressive_actions,
+    countIf(type = 'Shot') AS shots,
+    round(sumIf(ifNull(shot_xg, 0), type = 'Shot'), 3) AS xg,
+    countIf(type = 'Shot' AND outcome = 'Goal' OR type = 'Own Goal For') AS goals,
+    countIf(type = 'Pressure') AS pressures,
+    countIf(type = 'Pressure' AND x >= 60) AS pressures_opp_half,
+    countIf(type IN ('Ball Recovery', 'Interception') AND x >= 72) AS high_regains
+FROM touchline.events
+WHERE team != ''
+GROUP BY match_id, team, bucket;

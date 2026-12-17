@@ -58,8 +58,12 @@ Surfaces: chronological event stream / replay clock, pitch visualisations backed
 - Scripts that import `src/lib/*` need `tsx --conditions=react-server` because of `server-only`.
 - Next.js 16 has Cache Components on: don't add `export const dynamic` to routes.
 
+- Materialised view `team_buckets_5m_mv` (refreshable) → `team_buckets_5m`: whole-match aggregates, so every reader must filter `bucket_end <= clock`. `event_docs.doc` is native JSON; filter `t <= clock` there too. `pnpm ingest` repopulates both.
+- Security findings (session IDs from the client, no auth on API routes) are documented in IMPLEMENTATION.md and must be fixed before any public deployment. Run localhost-only.
+
 ## Agent conventions
 
+- Fast mode (effort low, 6 analytical tool calls) is the demo default; medium effort remains available.
 - Loop: `src/lib/agent.ts` (system prompt, brief, SSE events). Tools: `src/lib/tools.ts`. Ledger: `src/lib/ledger.ts`.
 - The model never sets the clock; tools clamp every window to it. Ledger reads hide versions written after the clock.
 - Ledger writes go through the number guard; don't bypass it. Briefings get a number audit shown in the UI.

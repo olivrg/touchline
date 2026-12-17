@@ -14,8 +14,35 @@ Demo match: **UEFA Euro 2024 Final, Spain 2–1 England** (StatsBomb `match_id 3
 | 4. Command centre UI | **Working** (16:35): replay, autonomous mode, live trace, ledger with history, evidence pitch, ask box, observability, ClickHouse Inspector |
 | 5. Ship | Not started |
 | E. Langfuse accountability (P0) | **Verified via the Langfuse API (16:52)**; visual dashboard check by Oli pending |
-| F. ClickHouse showcase (P0) | **Working**: Inspector (real counts, `system.query_log` timings, runs), evidence drill-down, 360 freeze frames. Cloud not provided; local Docker |
+| F. ClickHouse showcase (P0) | **Working**: refreshable materialised view + Tactical Momentum chart, native JSON explorer, Inspector (counts, `system.query_log`, MV status), evidence drill-down, 360 freeze frames. Cloud not provided; local Docker |
 | G. Sponsor demonstration | Script in `DEMO.md`; rehearsal pending |
+
+## Checkpoint 3 (17:15): ClickHouse showcase, evaluation scores, Fast mode
+
+**ClickHouse (feedback from the ClickHouse team)**
+- **Materialised view:** refreshable MV `team_buckets_5m_mv` (`REFRESH EVERY 1 MINUTE TO team_buckets_5m`), aggregating `events` with GROUP BY match, team and 5-minute bucket: passes, completed passes, final-third passes, progressive actions, shots, xG, goals, pressures, opp-half pressures, high regains. Each refresh replaces the target atomically; `pnpm ingest` refreshes it. Verified: 0 mismatched rows against the same aggregation over raw events; 40 rows (915 passes, 25 shots, xG 2.52) before and after re-ingest (no duplicates). Status from `system.view_refreshes` in the Inspector.
+- **Tactical Momentum chart** (`src/app/momentum.tsx`, `/api/momentum`): field tilt, opp-half pressures, xG per 5 min, cumulative xG; both teams; match-time axis; cursor; half-time line; markers where ledger entries were created or reassessed. Plots only buckets with `bucket_end <= cursor` from the MV (≈14 ms); the in-progress bucket is computed from raw events bounded by the cursor.
+- **Native JSON:** `event_docs.doc` (ClickHouse `JSON` type, 3,304 StatsBomb documents) with nested-path GROUP BY / filters on attributes not normalised into `events`: pass body part by team, shot technique / body part / first-time (e.g. Le Normand's first-time overhead kick). Shown in the Inspector's Event detail explorer with SQL, ms and rows read (18–52 ms). `events.raw` and all existing consumers unchanged.
+- **Replay boundary for the new queries:** checked at t = 0, 299, 300, 1650, 2822.7, 3000, 4351, end: no MV bucket ends after the cursor, the partial bucket ends at the cursor, JSON queries filter `t <= cursor`. PASSED.
+
+**Langfuse evaluations**
+- Deterministic scores on every trace (only when computed): `numerical_traceability`, `evidence_reference_validity`, `temporal_integrity` (runtime check of every time-bounded ClickHouse query against the replay clock; 9–19 checks per run, 0 violations so far), `validation_rejections`, `tool_success_rate`, plus `reassessment_verdict` / `later_reassessment`.
+- LLM-as-a-judge (`evidence_faithfulness`, `causal_discipline`, `reassessment_quality`) and alerts are **configured by Oli in the Langfuse dashboard** (instructions given 17:00); `ledger.write` and `reassessment` observations carry the cited evidence and earlier assessment as evaluator input. Arrival of judge scores and alert configuration not yet verified.
+- Agent Quality panel shows the deterministic scores and the judge scores (pending until they arrive, read via `/api/quality`).
+
+**Analytical accountability**
+- Monitoring criteria recorded with each entry and fed into later reassessments; `inconclusive` verdict; detector skips windows that mix halves (31 → 22 observations); rewind moves the autonomous cursor back; `?session=` opens a saved session (contingency).
+
+**Performance (same 20:00 → 25:00 sequence, fresh sessions, traced)**
+
+| Config | 20:00 | 25:00 reassessment | Tool calls | Deterministic scores | Depth |
+|---|---|---|---|---|---|
+| Medium effort | 38 s | 36 s | 8 / 9 | all 1.0 | 2 alternatives, 5–6 evidence refs per entry |
+| **Fast (default): low effort, 6-call budget** | **21 s** | **16 s** | 3 / 4 | all 1.0 | 1 alternative, 3 evidence refs |
+
+Fast keeps the demo arc (detect → hypothesis → revised at 25:00); untick **Fast** for deeper analysis.
+
+**Checks (17:13):** tsc 0 errors, eslint 0 problems, `check:detect` passes, production build succeeds, re-ingest verified.
 
 ## Langfuse verification (16:52, Langfuse Cloud EU, project "Touchline")
 
@@ -87,9 +114,10 @@ Key files: `src/lib/{metrics,detect,tools,agent,ledger,match,clickhouse}.ts`, `s
 - **Number guard limits:** it checks that a number exists in a cited result, not that it is attached to the right metric; integers ≤ 12 and minute marks (70') are exempt; matching allows rounding, so a coincidental match is possible.
 - **Possession share** is approximated from gaps between events (capped at 15 s), not from tracking data.
 - **Bench list** in `match_context` comes from the StatsBomb lineup file (the matchday squad), with no availability information.
-- **Security (automated review of checkpoint 1, both MEDIUM, open):** acceptable for a local laptop demo; must be fixed before any public deployment.
+- **Security (automated reviews, all MEDIUM, open; by decision not fixed during the hackathon; run localhost-only; MANDATORY before any public deployment):**
   1. *Broken access control / IDOR*, `src/app/api/ledger/route.ts`: the session comes from the `session` query parameter, so anyone who knows or guesses a session ID can read that session's ledger. Fix: issue session IDs on the server in a random httpOnly cookie and derive the session from it.
   2. *Missing authentication / cross-session write via the agent*, `src/app/api/investigate/route.ts`: anyone who can reach the server can start investigations (spending Claude credits, roughly $0.10–0.20 per run) and write to any session's ledger via `session_id`; raw error messages are returned to the client. Fix: server-issued session cookie, a shared demo token and rate limit on this route, generic client errors with details logged on the server.
+  3. *Session fixation*, `src/app/command-centre.tsx`: `?session=` (added for the contingency demo run) overrides the stored session for that page load. Fix: server-issued sessions; confirm before switching.
   - User authentication is out of scope by design (see CLAUDE.md), so the planned mitigation is session cookies, a demo token and rate limiting, not user accounts.
 - **Trace logging** to `agent_steps` / `agent_runs` is fire-and-forget; insert errors are swallowed.
 - **Credentials:** the `ant` sign-in token expires at 23:36 GMT; a deployed URL would need `ANTHROPIC_API_KEY`.

@@ -2,6 +2,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Momentum } from "./momentum";
 import { AWAY_COLOR, HOME_COLOR, Pitch } from "./pitch";
 
 type Obs = { id: string; kind: "fact" | "observation"; category: string; t: number; clock: string; team: string; title: string; detail: string; severity: number; evidence?: any };
@@ -326,6 +327,8 @@ export default function CommandCentre() {
             </div>
           </div>
 
+          <Momentum t={t} markers={[...ledger.flatMap((l) => l.history.map((h) => ({ t: h.t, label: h.status === "active" ? "new" : h.status.slice(0, 5) }))), ...runs.filter((r) => r.done && r.clock).map((r) => ({ t: r.done.t ?? 0, label: "" }))].filter((m, i, a) => m.t > 0 && a.findIndex((z) => z.t === m.t && z.label === m.label) === i)} />
+
           {selected && (
             <div className="max-h-56 overflow-y-auto rounded-lg border border-yellow-700/50 bg-slate-900/80 p-2 text-[11px]">
               <div className="mb-1 flex items-center justify-between">
@@ -462,6 +465,19 @@ export default function CommandCentre() {
                 </table>
               </div>
               <div>
+                <div className="mb-1 font-semibold text-slate-300">Materialised view</div>
+                {inspector.materialized_view ? (
+                  <div className="rounded border border-slate-800 bg-slate-900 p-2 font-mono text-[10px] text-slate-300">
+                    {inspector.materialized_view.view} → team_buckets_5m · status <span className="text-lime-300">{inspector.materialized_view.status}</span> · last refresh {inspector.materialized_view.last_success_time} · next {inspector.materialized_view.next_refresh_time} · {inspector.materialized_view.target_rows} rows
+                    <div className="mt-1 text-slate-500">REFRESH EVERY 1 MINUTE · SELECT match_id, team, intDiv(toUInt32(t), 300) AS bucket, countIf(...), sumIf(shot_xg, ...) FROM events WHERE team != &apos;&apos; GROUP BY match_id, team, bucket</div>
+                  </div>
+                ) : <div className="text-slate-500">unavailable</div>}
+                <table className="mt-1 w-full font-mono text-[10px]">
+                  <tbody>{(inspector.mv_queries ?? []).map((q: any, i: number) => <tr key={i} className="border-t border-slate-800 align-top"><td>{q.at}</td><td className="text-right text-lime-300">{q.ms}ms</td><td className="text-right">{q.read_rows}r</td><td className="truncate pl-2 text-slate-400" title={q.sql}>{q.sql.slice(0, 80)}</td></tr>)}</tbody>
+                </table>
+              </div>
+              <JsonExplorer t={t} />
+              <div>
                 <div className="mb-1 font-semibold text-slate-300">Temporal and spatial capabilities in use</div>
                 <ul className="list-disc space-y-0.5 pl-4 text-slate-400">{inspector.capabilities.map((c: string) => <li key={c}>{c}</li>)}</ul>
               </div>
@@ -469,6 +485,28 @@ export default function CommandCentre() {
           )}
         </aside>
       )}
+    </div>
+  );
+}
+
+function JsonExplorer({ t }: { t: number }) {
+  const [d, setD] = useState<any>(null);
+  useEffect(() => { fetch(`/api/json-explorer?t=${t}`).then((r) => r.json()).then(setD).catch(() => {}); }, [t]);
+  if (!d) return null;
+  return (
+    <div>
+      <div className="mb-1 font-semibold text-slate-300">Event detail explorer · native JSON ({d.source})</div>
+      {(["pass_body_part", "shots_detail"] as const).map((k) => (
+        <div key={k} className="mb-2 rounded border border-slate-800 bg-slate-900 p-2">
+          <pre className="mb-1 whitespace-pre-wrap font-mono text-[9.5px] text-sky-200/80">{d[k].sql}</pre>
+          {d[k].error ? <div className="text-red-300">{d[k].error}</div> : (
+            <>
+              <div className="text-[10px] text-slate-500">{d[k].rows.length} rows · {d[k].ms} ms · {d[k].read_rows} rows read · t ≤ cursor</div>
+              <table className="w-full font-mono text-[10px]"><tbody>{d[k].rows.slice(0, 8).map((r: any, i: number) => <tr key={i} className="border-t border-slate-800">{Object.values(r).map((v: any, j: number) => <td key={j} className="pr-2">{String(v)}</td>)}</tr>)}</tbody></table>
+            </>
+          )}
+        </div>
+      ))}
     </div>
   );
 }
