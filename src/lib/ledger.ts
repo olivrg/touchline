@@ -2,7 +2,7 @@ import "server-only";
 import { ch, query } from "./clickhouse";
 
 export type LedgerKind = "hypothesis" | "recommendation";
-export type LedgerStatus = "active" | "reinforced" | "revised" | "withdrawn";
+export type LedgerStatus = "active" | "reinforced" | "revised" | "withdrawn" | "inconclusive";
 
 export type EvidenceRef = { ref: string; claim: string };
 
@@ -12,6 +12,7 @@ export type LedgerPayload = {
   trade_offs?: string[];
   observation_ids?: string[];
   supports_entry_id?: string;
+  monitoring_criteria?: string[];
   reason?: string; // for reassessments
   previous_statement?: string;
 };

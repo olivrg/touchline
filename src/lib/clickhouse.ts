@@ -11,7 +11,23 @@ export const ch = createClient({
 });
 
 /** Set inside an investigation so its ClickHouse queries become Langfuse retriever observations. */
-export const investigationScope = new AsyncLocalStorage<{ traced: boolean; queries: { ms: number; rows: number }[] }>();
+export type Scope = {
+  traced: boolean;
+  queries: { ms: number; rows: number }[];
+  /** Replay boundary of this investigation and a runtime check of every query's time bound against it. */
+  clock: number;
+  temporal: { bounded: number; unbounded: number; violations: { sql: string; bound: number }[] };
+};
+export const investigationScope = new AsyncLocalStorage<Scope>();
+
+const TIME_PARAMS = ["to", "clock", "c", "t"];
+function checkTemporal(scope: Scope, sql: string, params: Record<string, unknown>) {
+  const bounds = TIME_PARAMS.filter((k) => typeof params[k] === "number").map((k) => params[k] as number);
+  if (!bounds.length) { scope.temporal.unbounded++; return; } // static metadata: lineups, squad, match info
+  scope.temporal.bounded++;
+  const max = Math.max(...bounds);
+  if (max > scope.clock + 1e-6) scope.temporal.violations.push({ sql: compact(sql).slice(0, 120), bound: max });
+}
 
 const compact = (sql: string) => sql.replace(/\s+/g, " ").trim();
 
@@ -29,6 +45,7 @@ async function run<T>(sql: string, params: Record<string, unknown>) {
 export async function query<T>(sql: string, params: Record<string, unknown> = {}): Promise<T[]> {
   const scope = investigationScope.getStore();
   if (!scope) return (await run<T>(sql, params)).rows;
+  checkTemporal(scope, sql, params);
   const exec = async () => {
     const r = await run<T>(sql, params);
     scope.queries.push({ ms: r.ms, rows: r.rows.length });

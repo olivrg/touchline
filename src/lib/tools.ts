@@ -30,6 +30,8 @@ export type ToolContext = {
   traceId: string;
   validation: { checks: number; rejections: number; failures: { tool: string; reason: string }[] };
   reassessments: Reassessment[];
+  evidence: { refs: number; valid: number; numbers: number; numbersTraced: number };
+  budget: { max: number; used: number };
 };
 
 export type Reassessment = {
@@ -47,9 +49,14 @@ function guard(ctx: ToolContext, tool: string, refs: string[], texts: string[]) 
   let reason: string | undefined;
   let bad: string[] = [];
   const unknown = refs.filter((r) => !ctx.results.has(r) && !ctx.observations.has(r));
+  ctx.evidence.refs += refs.length;
+  ctx.evidence.valid += refs.length - unknown.length;
+  const counted = countNumbers(texts);
   if (unknown.length) reason = `Unknown evidence refs: ${unknown.join(", ")}. Cite result_ids from this investigation (R1, R2, ...) or observation ids given in the brief.`;
   else {
     bad = unverified(texts, refs, ctx);
+    ctx.evidence.numbers += counted;
+    ctx.evidence.numbersTraced += counted - texts.reduce((a, tx) => a + [...tx.matchAll(/\d+(?:\.\d+)?/g)].filter((m) => bad.includes(m[0])).length, 0);
     if (bad.length) reason = `These numbers do not appear in any cited result: ${bad.join(", ")}. Cite the result that contains them, or remove them. Do not compute new numbers yourself.`;
   }
   startObservation("evidence-number-guard", {
@@ -66,11 +73,25 @@ function guard(ctx: ToolContext, tool: string, refs: string[], texts: string[]) 
   }
 }
 
+/** Bounded excerpt of the data behind an evidence ref, so evaluators see the evidence, not just the claim. */
+export function evidenceExcerpt(ctx: ToolContext, ref: string, n = 1500) {
+  const r = ctx.results.get(ref);
+  const o = ctx.observations.get(ref);
+  const data = r ? { source: `ClickHouse result from ${r.tool}`, result: r.result } : o ? { source: "Touchline data feed (deterministic)", observation: o } : { source: "unresolved reference" };
+  const json = JSON.stringify(data);
+  return json.length <= n ? data : { source: data.source, excerpt: json.slice(0, n) + "…" };
+}
+
 function ledgerSpan(ctx: ToolContext, v: Omit<LedgerVersion, "created_at">, extra: Record<string, unknown> = {}) {
   startObservation("ledger.write", {
-    input: { entry_id: v.entry_id, version: v.version, kind: v.kind, status: v.status, team: v.team, title: v.title, statement: v.statement, confidence: v.confidence },
-    output: { stored: "clickhouse touchline.ledger (append-only)", entry_id: v.entry_id, version: v.version },
-    metadata: { clock: v.clock, t: v.t, run_id: v.run_id, ...extra },
+    input: {
+      replay_clock: v.clock,
+      cited_evidence: v.payload.evidence.map((e) => ({ ref: e.ref, claim: e.claim, data: evidenceExcerpt(ctx, e.ref) })),
+      tested_alternatives: v.payload.alternatives,
+    },
+    output: { entry_id: v.entry_id, version: v.version, kind: v.kind, status: v.status, team: v.team, title: v.title, statement: v.statement,
+      confidence: v.confidence, trade_offs: v.payload.trade_offs, monitoring_criteria: v.payload.monitoring_criteria, reason: v.payload.reason },
+    metadata: { clock: v.clock, t: v.t, run_id: v.run_id, stored: "clickhouse touchline.ledger (append-only)", ...extra },
   }, { asType: "span" }).end();
 }
 
@@ -342,6 +363,18 @@ function numberMatches(text: string, allowed: number[]) {
   return allowed.some((v) => Math.abs(n - v) <= unit / 2 + 1e-9 || Math.abs(n - Math.trunc(v / unit) * unit) < 1e-9);
 }
 
+function countNumbers(texts: string[]) {
+  let n = 0;
+  for (const text of texts)
+    for (const m of text.matchAll(/\d+(?:\.\d+)?/g)) {
+      const after = text[m.index! + m[0].length] ?? "";
+      if (after === "'" || after === "’") continue;
+      if (!m[0].includes(".") && Number(m[0]) <= 12) continue;
+      n++;
+    }
+  return n;
+}
+
 /** Numbers in `texts` that appear in none of the cited sources. Small counts (<= 12) and minute marks (70') are exempt. */
 function unverified(texts: string[], refs: string[], ctx: ToolContext) {
   const allowed: number[] = [];
@@ -387,6 +420,7 @@ const RecordEntry = z.object({
   trade_offs: z.array(z.string()).optional().describe("Required for recommendations: what the change risks or gives up."),
   observation_ids: z.array(z.string()).optional(),
   supports_entry_id: z.string().optional().describe("For a recommendation: the hypothesis entry it acts on."),
+  monitoring_criteria: z.array(z.string()).optional().describe("What later evidence would reinforce or overturn this entry, checked at the next reassessment. These are criteria for the future, not claims about the data so far."),
 });
 
 async function recordEntry(ctx: ToolContext, e: z.infer<typeof RecordEntry>) {
@@ -401,7 +435,7 @@ async function recordEntry(ctx: ToolContext, e: z.infer<typeof RecordEntry>) {
   const entryId = `L-${ctx.runId.slice(-4)}-${++ctx.entryCounter.n}`;
   const payload: LedgerPayload = {
     evidence: e.evidence, alternatives: e.alternatives, trade_offs: e.trade_offs,
-    observation_ids: e.observation_ids, supports_entry_id: e.supports_entry_id,
+    observation_ids: e.observation_ids, supports_entry_id: e.supports_entry_id, monitoring_criteria: e.monitoring_criteria,
   };
   const v: Omit<LedgerVersion, "created_at"> = {
     entry_id: entryId, version: 1, run_id: ctx.runId, t: ctx.clock, clock: clockLabel(ctx.clock, ctx.offsets),
@@ -417,7 +451,7 @@ async function recordEntry(ctx: ToolContext, e: z.infer<typeof RecordEntry>) {
 
 const ReassessEntry = z.object({
   entry_id: z.string(),
-  verdict: z.enum(["reinforced", "revised", "withdrawn"]),
+  verdict: z.enum(["reinforced", "revised", "withdrawn", "inconclusive"]).describe("inconclusive: the new evidence is insufficient to reinforce, revise or withdraw."),
   reason: z.string().describe("Why, in 1-3 sentences, grounded in the cited evidence."),
   evidence: z.array(EvidenceRef).min(1),
   revised_statement: z.string().optional().describe("Required when verdict is revised."),
@@ -451,6 +485,16 @@ async function reassessEntry(ctx: ToolContext, e: z.infer<typeof ReassessEntry>)
   };
   ctx.reassessments.push(link);
   ledgerSpan(ctx, v, { operation: "reassess", ...link });
+  startObservation("reassessment", {
+    input: {
+      original_assessment: { clock: first.clock, kind: first.kind, statement: first.statement, confidence: first.confidence, evidence: first.payload.evidence, monitoring_criteria: first.payload.monitoring_criteria },
+      previous_version: { version: prev.version, clock: prev.clock, status: prev.status, statement: prev.statement, confidence: prev.confidence, reason: prev.payload.reason },
+      new_evidence: e.evidence.map((x) => ({ ref: x.ref, claim: x.claim, data: evidenceExcerpt(ctx, x.ref) })),
+      replay_clock_now: v.clock,
+    },
+    output: { verdict: e.verdict, reason: e.reason, revised_statement: e.revised_statement, confidence: v.confidence },
+    metadata: { entry_id: entry.entry_id, from_version: prev.version, to_version: v.version, original_trace_id: first.trace_id, previous_trace_id: prev.trace_id },
+  }, { asType: "span" }).end();
   entry.status = e.verdict; // so a second reassessment in the same run sees the new state
   entry.version = v.version;
   entry.history.push({ ...v, created_at: new Date().toISOString() });
@@ -533,7 +577,10 @@ export async function runTool(ctx: ToolContext, name: string, rawInput: unknown)
   if (!spec) return { isError: true, content: { error: `Unknown tool ${name}` } };
   const parsed = spec.schema(ctx).safeParse(rawInput ?? {});
   if (!parsed.success) return { isError: true, content: { error: "Invalid input", issues: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`) } };
+  if (spec.analytical && ctx.budget.max > 0 && ctx.budget.used >= ctx.budget.max)
+    return { isError: true, content: { error: `Analytical tool budget of ${ctx.budget.max} calls is used up. Record or reassess with the evidence you have, then write the briefing.` } };
   try {
+    if (spec.analytical) ctx.budget.used++;
     const result = await spec.run(ctx, parsed.data);
     if (!spec.analytical) return { isError: false, content: result };
     const resultId = `R${[...ctx.results.keys()].filter((k) => k.startsWith("R")).length + 1}`;

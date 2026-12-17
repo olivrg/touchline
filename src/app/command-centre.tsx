@@ -23,6 +23,7 @@ const STATUS_STYLE: Record<string, string> = {
   reinforced: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40",
   revised: "bg-amber-500/15 text-amber-300 border-amber-500/40",
   withdrawn: "bg-zinc-500/15 text-zinc-400 border-zinc-500/40 line-through",
+  inconclusive: "bg-slate-500/15 text-slate-300 border-slate-500/40",
 };
 const pct = (v: number | null | undefined) => (v == null ? "–" : `${Math.round(v * 100)}%`);
 
@@ -47,7 +48,7 @@ export default function CommandCentre() {
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(60);
   const [auto, setAuto] = useState(true);
-  const [fast, setFast] = useState(false);
+  const [fast, setFast] = useState(true);
   const [state, setState] = useState<any>(null);
   const [ledger, setLedger] = useState<Entry[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
@@ -63,7 +64,7 @@ export default function CommandCentre() {
   const pendingT = useRef<number | null>(null);
 
   useEffect(() => {
-    let s = localStorage.getItem("touchline-session");
+    let s = new URLSearchParams(window.location.search).get("session") ?? localStorage.getItem("touchline-session");
     if (!s) { s = `s-${crypto.randomUUID().slice(0, 8)}`; localStorage.setItem("touchline-session", s); }
     setSession(s);
     fetch("/api/telemetry").then((r) => r.json()).then(setTelemetry).catch(() => setTelemetry({ state: "degraded", reason: "status unavailable" }));
@@ -115,7 +116,7 @@ export default function CommandCentre() {
     try {
       const res = await fetch("/api/investigate", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ t: at, session_id: session, since_t: since, question: opts.question, trigger_type: opts.trigger_type, effort: fast ? "low" : "medium" }),
+        body: JSON.stringify({ t: at, session_id: session, since_t: since, question: opts.question, trigger_type: opts.trigger_type, effort: fast ? "low" : "medium", budget: fast ? 6 : undefined }),
       });
       const reader = res.body!.getReader();
       const dec = new TextDecoder();
@@ -189,6 +190,13 @@ export default function CommandCentre() {
     if (res.ok) { const d = await res.json(); setSelected({ kind: "result", run_id: runId, ref, tool: d.tool, input: d.input, result: d.result, claim, ms: d.duration_ms }); }
   };
 
+  // Rewind-safe: moving back in time also moves the autonomous cursor back, and the ledger reloads as it was at that time.
+  const seek = (v: number) => {
+    if (v < lastInvestigated.current) lastInvestigated.current = v;
+    setSelected(null);
+    setT(v);
+  };
+
   const selectObservation = async (o: Obs) => {
     if (o.kind === "fact" && o.category === "goal") {
       const r = await fetch(`/api/freeze?event=${o.id.replace(/^fact-/, "")}&t=${t}`);
@@ -249,9 +257,9 @@ export default function CommandCentre() {
         <select value={speed} onChange={(e) => setSpeed(Number(e.target.value))} className="rounded bg-slate-800 px-1 py-1">
           {[30, 60, 120, 240].map((s) => <option key={s} value={s}>×{s}</option>)}
         </select>
-        <input type="range" min={0} max={m?.end_t ?? 5764} step={1} value={t} disabled={running} onChange={(e) => { setPlaying(false); setT(Number(e.target.value)); }} className="flex-1 accent-lime-400" />
+        <input type="range" min={0} max={m?.end_t ?? 5764} step={1} value={t} disabled={running} onChange={(e) => { setPlaying(false); seek(Number(e.target.value)); }} className="flex-1 accent-lime-400" />
         <div className="flex flex-wrap gap-1">
-          {JUMPS.map(([l, v]) => <button key={l} disabled={running} onClick={() => { setPlaying(false); setT(v); }} className="rounded border border-slate-700 px-1.5 py-0.5 text-slate-300 hover:bg-slate-800 disabled:opacity-40">{l}</button>)}
+          {JUMPS.map(([l, v]) => <button key={l} disabled={running} onClick={() => { setPlaying(false); seek(v); }} className="rounded border border-slate-700 px-1.5 py-0.5 text-slate-300 hover:bg-slate-800 disabled:opacity-40">{l}</button>)}
         </div>
         <label title="Lower reasoning effort: faster, less thorough" className="flex items-center gap-1 text-slate-300"><input type="checkbox" checked={fast} onChange={(e) => setFast(e.target.checked)} className="accent-lime-400" />Fast</label>
         <label className="flex items-center gap-1 text-slate-300"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} className="accent-lime-400" />Autonomous</label>
@@ -401,6 +409,7 @@ export default function CommandCentre() {
                 <div className={`mt-1 font-semibold leading-snug ${l.status === "withdrawn" ? "line-through" : ""}`}>{l.title}</div>
                 <div className="mt-0.5 text-[11.5px] leading-snug text-slate-300">{l.statement}</div>
                 {l.payload.trade_offs?.length > 0 && <div className="mt-1 text-[11px] text-amber-200/80">Trade-offs: {l.payload.trade_offs.join(" · ")}</div>}
+                {l.history[0].payload.monitoring_criteria?.length > 0 && <div className="mt-1 text-[11px] text-sky-200/80">Monitoring criteria (set {l.history[0].clock}): {l.history[0].payload.monitoring_criteria.join(" · ")}</div>}
                 {l.payload.alternatives?.length > 0 && <div className="mt-1 text-[11px] text-slate-400">Tested alternatives: {l.payload.alternatives.map((a: any) => `${a.hypothesis} (${a.status})`).join(" · ")}</div>}
                 <div className="mt-1.5 flex flex-wrap gap-1">
                   {l.payload.evidence.map((ev: any, i: number) => (
@@ -464,6 +473,42 @@ export default function CommandCentre() {
   );
 }
 
+const JUDGES = ["evidence_faithfulness", "causal_discipline", "reassessment_quality"];
+
+function AgentQuality({ done }: { done: any }) {
+  const [judge, setJudge] = useState<any>(null);
+  const traceId = done.observability?.trace_id;
+  useEffect(() => {
+    if (!traceId) return;
+    let alive = true;
+    const load = () => fetch(`/api/quality?trace=${traceId}`).then((r) => r.json()).then((d) => alive && setJudge(d)).catch(() => {});
+    load();
+    const id = setInterval(load, 15000);
+    return () => { alive = false; clearInterval(id); };
+  }, [traceId]);
+  const q = done.quality ?? {};
+  const fmt = (v: number | null, name: string) => (v == null ? "unavailable" : name === "validation_rejections" ? String(v) : `${Math.round(v * 100)}%`);
+  return (
+    <div className="mt-1.5 border-t border-slate-800 pt-1.5">
+      <div className="mb-1 font-semibold uppercase tracking-[0.12em] text-slate-400">Agent quality</div>
+      <div className="grid grid-cols-5 gap-1 font-mono text-[10px]">
+        {Object.entries(q).map(([name, v]: [string, any]) => (
+          <div key={name} title={v.detail} className={`rounded border px-1 py-0.5 ${v.value == null ? "border-slate-700 text-slate-500" : (name === "validation_rejections" ? v.value === 0 : v.value === 1) ? "border-emerald-700 text-emerald-300" : "border-amber-700 text-amber-300"}`}>
+            <div className="truncate">{name}</div><div className="text-[11px]">{fmt(v.value, name)}</div>
+          </div>
+        ))}
+      </div>
+      <div className="mt-1 flex flex-wrap gap-1 font-mono text-[10px]">
+        {JUDGES.map((name) => {
+          const s = judge?.scores?.find((x: any) => x.name === name);
+          return <span key={name} title={s?.comment ?? "Langfuse LLM-as-a-judge evaluator, runs asynchronously after the trace completes"} className={`rounded border px-1 py-0.5 ${s ? (Number(s.value) >= 0.8 ? "border-emerald-700 text-emerald-300" : "border-amber-700 text-amber-300") : "border-slate-700 text-slate-500"}`}>{name}: {s ? Number(s.value).toFixed(2) : judge?.available === false ? "unavailable" : "pending (Langfuse judge)"}</span>;
+        })}
+      </div>
+      <div className="mt-1 text-[10px] text-slate-500">Deterministic scores are computed by Touchline and sent to Langfuse; judge scores come from Langfuse evaluators. Alerts are configured in Langfuse.</div>
+    </div>
+  );
+}
+
 function Observability({ done, link }: { done: any; link?: string }) {
   const o = done.observability ?? {};
   const u = done.usage ?? {};
@@ -486,6 +531,7 @@ function Observability({ done, link }: { done: any; link?: string }) {
         <span className={o.langfuse === "exported" ? "text-emerald-300" : "text-amber-300"}>Langfuse: {o.langfuse}{o.reason ? ` (${o.reason})` : ""}</span>
         {link && <a href={link} target="_blank" rel="noreferrer" className="rounded border border-sky-600 px-2 py-0.5 text-sky-300 hover:bg-sky-500/10">Inspect investigation trace ↗</a>}
       </div>
+      {done.quality && <AgentQuality done={done} />}
     </div>
   );
 }

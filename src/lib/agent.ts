@@ -22,8 +22,8 @@ const SYSTEM = `You are Touchline, an autonomous tactical analyst: football's ta
 Each investigation:
 1. Orient. Read the brief. Call match_context when shape, personnel or the bench matters.
 2. Investigate. Choose your own tools. For any shift worth explaining, set out at least two competing explanations and test them: compare_windows to size the change, zone_map to see where it happened, player_involvement and pass_network to see who drove or lost it, list_events and freeze_frame for specifics. Run independent calls in parallel. Aim for 3-8 tool calls; stop once the evidence settles the question or clearly cannot.
-3. Record. Write hypotheses and recommendations with record_entry. A recommendation is a concrete intervention (a substitution from the available bench, a role or shape change, a pressing or build-up adjustment) with its trade-offs.
-4. Reassess. For every open ledger entry the new evidence bears on, call reassess_entry to reinforce, revise or withdraw it. Withdraw without hesitation when the data has moved against an entry, and say why.
+3. Record. Write hypotheses and recommendations with record_entry. A recommendation is a concrete intervention (a substitution from the available bench, a role or shape change, a pressing or build-up adjustment) with its trade-offs. Give every entry monitoring_criteria: what later evidence would reinforce or overturn it.
+4. Reassess. For every open ledger entry the new evidence bears on, check its monitoring criteria and call reassess_entry to reinforce, revise or withdraw it, or mark it inconclusive when the new evidence is insufficient either way. Withdraw without hesitation when the data has moved against an entry, and say why.
 5. Finish with a briefing for the staff: under 120 words of plain text, no headings or markdown. Say what changed, what you concluded and how sure you are, what you would do, and what remains uncertain.
 
 Non-negotiable rules:
@@ -50,10 +50,12 @@ export type AgentEvent =
   | { type: "ledger"; entry: LedgerVersion }
   | { type: "done"; run_id: string; stop_reason: string; usage: Usage; final_text: string; ms: number; audit: { checked: number; traced: number; unverified: string[] };
       validation: { checks: number; rejections: number }; reassessments: Reassessment[]; trigger_type: TriggerType;
+      quality: Quality; temporal: { bounded: number; unbounded: number; violations: { sql: string; bound: number }[] };
       observability: { langfuse: "exported" | "disabled" | "degraded"; reason?: string; trace_id?: string; trace_url?: string } }
   | { type: "error"; message: string };
 
 export type TriggerType = "autonomous" | "manual" | "reassessment";
+export type Quality = Record<"numerical_traceability" | "evidence_reference_validity" | "temporal_integrity" | "validation_rejections" | "tool_success_rate", { value: number | null; detail: string }>;
 
 type Usage = { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number; tool_calls: number; tool_errors: number; turns: number; clickhouse_queries: number; clickhouse_ms: number };
 
@@ -66,7 +68,8 @@ function describeItem(o: Observation) {
 function describeEntry(l: LedgerEntry) {
   const ev = l.payload.evidence.map((e) => `${e.ref}: ${e.claim}`).join(" | ");
   const hist = l.history.map((h) => `${h.status}@${h.clock}`).join(" → ");
-  return `- [${l.entry_id}] ${l.kind.toUpperCase()} · ${l.team} · confidence ${l.confidence} · status ${l.status} (${hist})\n  ${l.title}. ${l.statement}\n  Evidence then: ${ev}${l.payload.reason ? `\n  Last reassessment: ${l.payload.reason}` : ""}`;
+  const crit = l.history[0].payload.monitoring_criteria;
+  return `- [${l.entry_id}] ${l.kind.toUpperCase()} · ${l.team} · confidence ${l.confidence} · status ${l.status} (${hist})\n  ${l.title}. ${l.statement}\n  Evidence then: ${ev}${crit?.length ? `\n  Monitoring criteria set at ${l.history[0].clock}: ${crit.join(" | ")}` : ""}${l.payload.reason ? `\n  Last reassessment: ${l.payload.reason}` : ""}`;
 }
 
 const bound = (v: unknown, n = 3000) => {
@@ -74,13 +77,13 @@ const bound = (v: unknown, n = 3000) => {
   return s.length <= n ? v : { truncated: true, preview: s.slice(0, n) };
 };
 
-type RunOpts = { matchId: number; clock: number; sessionId: string; sinceT: number; question?: string; triggerType?: TriggerType; effort?: "low" | "medium" | "high" };
+type RunOpts = { matchId: number; clock: number; sessionId: string; sinceT: number; question?: string; triggerType?: TriggerType; effort?: "low" | "medium" | "high"; budget?: number };
 
 /** One investigation. Langfuse wraps it as an agent trace; if Langfuse is off or down, the run is unaffected. */
 export async function runInvestigation(opts: RunOpts, emit: (e: AgentEvent) => void) {
   const tel = telemetry();
   const triggerType: TriggerType = opts.question ? "manual" : opts.triggerType ?? "autonomous";
-  const scope = { traced: tel.enabled, queries: [] as { ms: number; rows: number }[] };
+  const scope = { traced: tel.enabled, queries: [] as { ms: number; rows: number }[], clock: opts.clock, temporal: { bounded: 0, unbounded: 0, violations: [] as { sql: string; bound: number }[] } };
   const result = await investigationScope.run(scope, () =>
     context.with(ROOT_CONTEXT, () =>
       startActiveObservation(
@@ -102,20 +105,17 @@ export async function runInvestigation(opts: RunOpts, emit: (e: AgentEvent) => v
     ),
   );
 
-  // Scores (limited numerical checks and outcomes, not factual validation) and cross-trace links.
+  // Deterministic evaluation scores. A score is only sent when its evaluation actually ran; otherwise it is reported unavailable.
+  const q = result.quality;
   let observability: Extract<AgentEvent, { type: "done" }>["observability"] = { langfuse: "disabled", reason: tel.reason };
   if (tel.enabled && result.traceId) {
     const c = tel.client!;
     const traceId = result.traceId;
     try {
-      if (result.audit.checked)
-        c.score.create({ traceId, name: "briefing_numeric_audit_coverage", value: result.audit.traced / result.audit.checked, dataType: "NUMERIC",
-          comment: `${result.audit.traced}/${result.audit.checked} numbers in the briefing appear in this run's tool results or observations. Limited numerical check, not factual validation.` });
-      c.score.create({ traceId, name: "evidence_guard_rejections", value: result.validation.rejections, dataType: "NUMERIC",
-        comment: `${result.validation.rejections} of ${result.validation.checks} ledger writes rejected by the numerical evidence guard.` });
-      if (result.usage.tool_calls)
-        c.score.create({ traceId, name: "tool_success_rate", value: (result.usage.tool_calls - result.usage.tool_errors) / result.usage.tool_calls, dataType: "NUMERIC",
-          comment: `${result.usage.tool_calls - result.usage.tool_errors}/${result.usage.tool_calls} tool calls succeeded.` });
+      for (const [name, v] of Object.entries(q)) {
+        if (v.value == null) continue;
+        c.score.create({ traceId, name, value: v.value, dataType: "NUMERIC", comment: v.detail });
+      }
       for (const r of result.reassessments) {
         c.score.create({ traceId, name: "reassessment_verdict", value: r.verdict, dataType: "CATEGORICAL",
           comment: `${r.entry_id} v${r.from_version}→v${r.to_version} at ${r.new_clock}; previous version written at ${r.previous_clock} (trace ${r.previous_trace_id || "n/a"}), original at ${r.original_clock} (trace ${r.original_trace_id || "n/a"}).` });
@@ -142,7 +142,7 @@ export async function runInvestigation(opts: RunOpts, emit: (e: AgentEvent) => v
 
   emit({ type: "done", run_id: result.runId, stop_reason: result.stopReason, usage: result.usage, final_text: result.finalText, ms: result.ms,
     audit: result.audit, validation: { checks: result.validation.checks, rejections: result.validation.rejections }, reassessments: result.reassessments,
-    trigger_type: triggerType, observability });
+    trigger_type: triggerType, observability, quality: q, temporal: scope.temporal });
 }
 
 async function investigate(
@@ -150,7 +150,7 @@ async function investigate(
   emit: (e: AgentEvent) => void,
   root: { update: (a: Record<string, unknown>) => unknown },
   traceId: string,
-  scope: { queries: { ms: number; rows: number }[] },
+  scope: { queries: { ms: number; rows: number }[]; temporal: { bounded: number; unbounded: number; violations: { sql: string; bound: number }[] } },
 ) {
   const started = Date.now();
   const m = await getMatch(opts.matchId);
@@ -175,6 +175,8 @@ async function investigate(
     ledger, results: new Map(), entryCounter: { n: 0 },
     onLedger: (entry) => emit({ type: "ledger", entry }),
     traceId, validation: { checks: 0, rejections: 0, failures: [] }, reassessments: [],
+    evidence: { refs: 0, valid: 0, numbers: 0, numbersTraced: 0 },
+    budget: { max: opts.budget ?? 0, used: 0 },
   };
 
   const half2 = m.period_offsets[1];
@@ -201,6 +203,7 @@ async function investigate(
     ``,
     `## Task`,
     task,
+    ...(opts.budget ? [``, `Budget: at most ${opts.budget} analytical tool calls this investigation; plan them and run independent calls in parallel.`] : []),
   ].join("\n");
 
   const trigger = opts.question ? `question: ${opts.question}` : `${opts.triggerType}: ${fresh.length} new items`;
@@ -348,5 +351,24 @@ async function investigate(
       preceding_traces: [...new Set(ctx.reassessments.map((r) => r.previous_trace_id).filter(Boolean))] },
     ...(stopReason !== "end_turn" ? { level: "WARNING" as const, statusMessage: `stop_reason ${stopReason}` } : {}),
   });
-  return { runId, traceId, clock, trigger, stopReason, usage, finalText, ms, audit, validation: ctx.validation, reassessments: ctx.reassessments };
+  const nChecked = ctx.evidence.numbers + audit.checked;
+  const nTraced = ctx.evidence.numbersTraced + audit.traced;
+  const tv = scope.temporal;
+  const quality: Quality = {
+    numerical_traceability: nChecked
+      ? { value: nTraced / nChecked, detail: `${nTraced}/${nChecked} numbers in attempted ledger writes and the briefing appear in a cited ClickHouse result or observation. Limited numerical check, not factual validation.` }
+      : { value: null, detail: "Unavailable: no auditable numbers in this run." },
+    evidence_reference_validity: ctx.evidence.refs
+      ? { value: ctx.evidence.valid / ctx.evidence.refs, detail: `${ctx.evidence.valid}/${ctx.evidence.refs} evidence references in ledger writes resolved to a result or observation available in this run.` }
+      : { value: null, detail: "Unavailable: no ledger writes cited evidence in this run." },
+    temporal_integrity: tv.bounded
+      ? { value: tv.violations.length ? 0 : 1, detail: `${tv.bounded} time-bounded ClickHouse queries checked at runtime; ${tv.violations.length} had an upper bound after the replay clock (t=${clock.toFixed(1)}). ${tv.unbounded} queries had no time parameter (squad and match metadata, or freeze-frame rows of an event already checked to be before the clock).` }
+      : { value: null, detail: "Unavailable: no time-bounded queries ran." },
+    validation_rejections: { value: ctx.validation.rejections, detail: `${ctx.validation.rejections} of ${ctx.validation.checks} ledger writes rejected by the numerical evidence guard.` },
+    tool_success_rate: usage.tool_calls
+      ? { value: (usage.tool_calls - usage.tool_errors) / usage.tool_calls, detail: `${usage.tool_calls - usage.tool_errors}/${usage.tool_calls} tool calls succeeded.` }
+      : { value: null, detail: "Unavailable: no tool calls." },
+  };
+  root.update({ metadata: { quality } });
+  return { runId, traceId, clock, trigger, stopReason, usage, finalText, ms, audit, validation: ctx.validation, reassessments: ctx.reassessments, quality };
 }

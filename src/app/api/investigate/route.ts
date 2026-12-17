@@ -14,6 +14,7 @@ export async function POST(request: Request) {
     question: typeof body.question === "string" && body.question.trim() ? body.question.trim().slice(0, 500) : undefined,
     triggerType: (["autonomous", "manual", "reassessment"].includes(body.trigger_type) ? body.trigger_type : "autonomous") as TriggerType,
     effort: body.effort === "low" ? ("low" as const) : undefined,
+    budget: Number.isInteger(body.budget) && body.budget > 0 ? Math.min(body.budget, 12) : undefined,
   };
   const encoder = new TextEncoder();
   const stream = new ReadableStream({

@@ -146,6 +146,9 @@ export async function detect(matchId: number, clock: number) {
     const win: [number, number] = [(k - 1) * BUCKET_S, (k + 1) * BUCKET_S];
     const prevWin: [number, number] = [(k - 3) * BUCKET_S, (k - 1) * BUCKET_S];
     const at = (k + 1) * BUCKET_S;
+    // Comparable windows only: skip when either window mixes first- and second-half play.
+    const straddles = (w: [number, number]) => offsets.slice(1).some((o) => o > w[0] && o < w[1]);
+    if (straddles(win) || straddles(prevWin)) continue;
     const candidates: (Observation & { key: string })[] = [];
 
     for (const rule of RULES) {
