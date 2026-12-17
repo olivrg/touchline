@@ -64,7 +64,10 @@ Key files: `src/lib/{metrics,detect,tools,agent,ledger,match,clickhouse}.ts`, `s
 - **Number guard limits:** it checks that a number exists in a cited result, not that it is attached to the right metric; integers ≤ 12 and minute marks (70') are exempt; matching allows rounding, so a coincidental match is possible.
 - **Possession share** is approximated from gaps between events (capped at 15 s), not from tracking data.
 - **Bench list** in `match_context` comes from the StatsBomb lineup file (the matchday squad), with no availability information.
-- **API routes** have no authentication and trust the client's `session_id`; local use only.
+- **Security (automated review of checkpoint 1, both MEDIUM, open):** acceptable for a local laptop demo; must be fixed before any public deployment.
+  1. *Broken access control / IDOR*, `src/app/api/ledger/route.ts`: the session comes from the `session` query parameter, so anyone who knows or guesses a session ID can read that session's ledger. Fix: issue session IDs on the server in a random httpOnly cookie and derive the session from it.
+  2. *Missing authentication / cross-session write via the agent*, `src/app/api/investigate/route.ts`: anyone who can reach the server can start investigations (spending Claude credits, roughly $0.10–0.20 per run) and write to any session's ledger via `session_id`; raw error messages are returned to the client. Fix: server-issued session cookie, a shared demo token and rate limit on this route, generic client errors with details logged on the server.
+  - User authentication is out of scope by design (see CLAUDE.md), so the planned mitigation is session cookies, a demo token and rate limiting, not user accounts.
 - **Trace logging** to `agent_steps` / `agent_runs` is fire-and-forget; insert errors are swallowed.
 - **Credentials:** the `ant` sign-in token expires at 23:36 GMT; a deployed URL would need `ANTHROPIC_API_KEY`.
 - `pnpm-workspace.yaml` contains a pnpm 11 `allowBuilds` placeholder for esbuild; a fresh `pnpm install` may prompt to approve it.
