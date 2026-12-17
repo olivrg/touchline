@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  serverExternalPackages: ["@opentelemetry/sdk-node", "@opentelemetry/api", "@langfuse/otel", "@langfuse/tracing", "@langfuse/client", "@clickhouse/client"],
   cacheComponents: true,
   partialPrefetching: true,
   turbopack: {

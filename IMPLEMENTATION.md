@@ -1,6 +1,8 @@
 # Implementation status
 
-**Checkpoint 1 · 17 Dec 2026, ~16:10 GMT.** Pens down 17:45 GMT.
+**Checkpoint 1 · 17 Dec 2026, ~16:10 GMT.** **Revised deadline 18:00 GMT; build stops 17:35** (25-minute rehearsal and submission buffer).
+
+**Mandatory sponsor priorities (from 16:20):** Anthropic = intelligence, ClickHouse = analytical memory, Langfuse = accountability. Order: (1) command centre UI, (2) autonomous investigation and reassessment, (3) Langfuse tracing verified in the dashboard, (4) ClickHouse Inspector and evidence inspection (Cloud not provided: local Docker, eligibility being confirmed by Oli), (5) monitoring and focused analytical fixes, (6) latency, (7) rehearse the sponsor demo.
 Demo match: **UEFA Euro 2024 Final, Spain 2–1 England** (StatsBomb `match_id 3943043`).
 
 | Stage | Status |
@@ -9,8 +11,19 @@ Demo match: **UEFA Euro 2024 Final, Spain 2–1 England** (StatsBomb `match_id 3
 | 1. Data | Done |
 | 2. Replay clock and detection (Observe) | Done |
 | 3. Agent (Investigate, Recommend, Reassess) | Done, backend only |
-| 4. Command centre UI | **Not started** (`src/app/page.tsx` is still the Next.js placeholder) |
+| 4. Command centre UI | **Working** (16:35): replay, autonomous mode, live trace, ledger with history, evidence pitch, ask box, observability, ClickHouse Inspector |
 | 5. Ship | Not started |
+| E. Langfuse accountability (P0) | **Implemented, not yet verified**: waiting for Langfuse keys in `.env.local`; degraded state verified |
+| F. ClickHouse showcase (P0) | **Working**: Inspector (real counts, `system.query_log` timings, runs), evidence drill-down, 360 freeze frames. Cloud not provided; local Docker |
+| G. Sponsor demonstration | Script in `DEMO.md`; rehearsal pending |
+
+## Checkpoint 2 progress (16:35)
+
+- **UI** (`src/app/command-centre.tsx`, `src/app/pitch.tsx`): header with score, clock and provenance; replay controls with jumps; Autonomous mode (pauses at each new observation or goal, investigates, resumes); Fast (low effort) toggle; Investigate now / Reassess ledger / Ask; data feed with FACT / OBSERVATION badges; event stream; evidence pitch (live events, zone grids, pass networks, event lists, 360 freeze frames); last-10-minute metric bars; live investigation trace with result ids and latencies; ledger cards with kind, status, confidence, alternatives, trade-offs, evidence chips and per-version trace links; accountability footer per run; ClickHouse Inspector drawer.
+- **Verified in the browser (Playwright):** autonomous replay paused at 20:00 and 25:00 and ran two real investigations (30 s and 41 s, 8–9 tool calls, briefing numbers 12/12 and 11/11 traced); the 25:00 run revised the 20:00 hypothesis; clicking a goal fact drew its 360 freeze frame; Langfuse showed the degraded state without breaking anything.
+- **Langfuse** (`src/lib/telemetry.ts`, `src/instrumentation.ts`, `src/lib/agent.ts`, `src/lib/tools.ts`, `src/lib/clickhouse.ts`): root `agent` observation per investigation inside `propagateAttributes` (session, tags, metadata); one `generation` per Claude call with model, usage (input, output, cache read, cache write), completion start time and stop reason; one `tool` observation per tool call; a `retriever` per ClickHouse query (SQL, rows, measured ms, server read_rows); a `guardrail` per evidence check (WARNING on rejection); a `span` per ledger write (reassessments carry original/previous run, trace, version and clock); a `briefing` span with the numeric audit; scores (audit coverage, guard rejections, tool success rate, reassessment verdict, and `later_reassessment` on the earlier traces). Flushed after every run with a timeout; failures show as `degraded`, never break the run. Trace ids are stored on ledger versions and `agent_runs`.
+- **New APIs:** `/api/inspector`, `/api/evidence`, `/api/freeze`, `/api/telemetry`.
+- **Checks:** `tsc` 0 errors, `eslint` 0 problems, `check:detect` passes.
 
 ## What works end to end (backend, via API and scripts)
 

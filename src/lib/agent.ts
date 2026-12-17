@@ -1,12 +1,15 @@
 import "server-only";
 import Anthropic from "@anthropic-ai/sdk";
 import type { BetaMessageParam, BetaToolResultBlockParam, BetaToolUseBlock } from "@anthropic-ai/sdk/resources/beta/messages/messages";
-import { ch } from "./clickhouse";
+import { context, ROOT_CONTEXT } from "@opentelemetry/api";
+import { getActiveTraceId, propagateAttributes, startActiveObservation, startObservation } from "@langfuse/tracing";
+import { ch, investigationScope } from "./clickhouse";
+import { flushTelemetry, telemetry, traceUrl } from "./telemetry";
 import { detect, playerNames, type Observation } from "./detect";
 import { readLedger, type LedgerEntry, type LedgerVersion } from "./ledger";
 import { clockLabel, getMatch } from "./match";
 import { METRIC_DEFINITIONS } from "./metrics";
-import { auditNumbers, runTool, toolDefinitions, type ToolContext } from "./tools";
+import { auditNumbers, runTool, toolDefinitions, type Reassessment, type ToolContext } from "./tools";
 
 export const MODEL = process.env.TOUCHLINE_MODEL ?? "claude-opus-5-5";
 const EFFORT = (process.env.TOUCHLINE_EFFORT ?? "medium") as "low" | "medium" | "high";
@@ -45,10 +48,14 @@ export type AgentEvent =
   | { type: "tool_call"; id: string; name: string; input: unknown }
   | { type: "tool_result"; id: string; name: string; result_id?: string; is_error: boolean; content: unknown; ms: number }
   | { type: "ledger"; entry: LedgerVersion }
-  | { type: "done"; run_id: string; stop_reason: string; usage: Usage; final_text: string; ms: number; audit: { checked: number; traced: number; unverified: string[] } }
+  | { type: "done"; run_id: string; stop_reason: string; usage: Usage; final_text: string; ms: number; audit: { checked: number; traced: number; unverified: string[] };
+      validation: { checks: number; rejections: number }; reassessments: Reassessment[]; trigger_type: TriggerType;
+      observability: { langfuse: "exported" | "disabled" | "degraded"; reason?: string; trace_id?: string; trace_url?: string } }
   | { type: "error"; message: string };
 
-type Usage = { input_tokens: number; output_tokens: number; cache_read_tokens: number; tool_calls: number; turns: number };
+export type TriggerType = "autonomous" | "manual" | "reassessment";
+
+type Usage = { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number; tool_calls: number; tool_errors: number; turns: number; clickhouse_queries: number; clickhouse_ms: number };
 
 function describeItem(o: Observation) {
   if (o.kind === "fact") return `- [${o.id}] ${o.clock} FACT ${o.title}: ${o.detail}`;
@@ -62,14 +69,95 @@ function describeEntry(l: LedgerEntry) {
   return `- [${l.entry_id}] ${l.kind.toUpperCase()} · ${l.team} · confidence ${l.confidence} · status ${l.status} (${hist})\n  ${l.title}. ${l.statement}\n  Evidence then: ${ev}${l.payload.reason ? `\n  Last reassessment: ${l.payload.reason}` : ""}`;
 }
 
-export async function runInvestigation(
-  opts: { matchId: number; clock: number; sessionId: string; sinceT: number; question?: string },
+const bound = (v: unknown, n = 3000) => {
+  const s = JSON.stringify(v);
+  return s.length <= n ? v : { truncated: true, preview: s.slice(0, n) };
+};
+
+type RunOpts = { matchId: number; clock: number; sessionId: string; sinceT: number; question?: string; triggerType?: TriggerType; effort?: "low" | "medium" | "high" };
+
+/** One investigation. Langfuse wraps it as an agent trace; if Langfuse is off or down, the run is unaffected. */
+export async function runInvestigation(opts: RunOpts, emit: (e: AgentEvent) => void) {
+  const tel = telemetry();
+  const triggerType: TriggerType = opts.question ? "manual" : opts.triggerType ?? "autonomous";
+  const scope = { traced: tel.enabled, queries: [] as { ms: number; rows: number }[] };
+  const result = await investigationScope.run(scope, () =>
+    context.with(ROOT_CONTEXT, () =>
+      startActiveObservation(
+        "touchline.investigation",
+        async (root) => {
+          const traceId = getActiveTraceId() ?? "";
+          return propagateAttributes(
+            {
+              sessionId: opts.sessionId,
+              traceName: `Touchline ${triggerType} investigation`,
+              tags: ["touchline", triggerType, `match:${opts.matchId}`],
+              metadata: { match_id: String(opts.matchId), replay_t: opts.clock.toFixed(1), trigger_type: triggerType },
+            },
+            () => investigate({ ...opts, triggerType }, emit, root, tel.enabled && /^[0-9a-f]{32}$/.test(traceId) && !/^0+$/.test(traceId) ? traceId : "", scope),
+          );
+        },
+        { asType: "agent" },
+      ),
+    ),
+  );
+
+  // Scores (limited numerical checks and outcomes, not factual validation) and cross-trace links.
+  let observability: Extract<AgentEvent, { type: "done" }>["observability"] = { langfuse: "disabled", reason: tel.reason };
+  if (tel.enabled && result.traceId) {
+    const c = tel.client!;
+    const traceId = result.traceId;
+    try {
+      if (result.audit.checked)
+        c.score.create({ traceId, name: "briefing_numeric_audit_coverage", value: result.audit.traced / result.audit.checked, dataType: "NUMERIC",
+          comment: `${result.audit.traced}/${result.audit.checked} numbers in the briefing appear in this run's tool results or observations. Limited numerical check, not factual validation.` });
+      c.score.create({ traceId, name: "evidence_guard_rejections", value: result.validation.rejections, dataType: "NUMERIC",
+        comment: `${result.validation.rejections} of ${result.validation.checks} ledger writes rejected by the numerical evidence guard.` });
+      if (result.usage.tool_calls)
+        c.score.create({ traceId, name: "tool_success_rate", value: (result.usage.tool_calls - result.usage.tool_errors) / result.usage.tool_calls, dataType: "NUMERIC",
+          comment: `${result.usage.tool_calls - result.usage.tool_errors}/${result.usage.tool_calls} tool calls succeeded.` });
+      for (const r of result.reassessments) {
+        c.score.create({ traceId, name: "reassessment_verdict", value: r.verdict, dataType: "CATEGORICAL",
+          comment: `${r.entry_id} v${r.from_version}→v${r.to_version} at ${r.new_clock}; previous version written at ${r.previous_clock} (trace ${r.previous_trace_id || "n/a"}), original at ${r.original_clock} (trace ${r.original_trace_id || "n/a"}).` });
+        for (const earlier of new Set([r.previous_trace_id, r.original_trace_id].filter(Boolean)))
+          c.score.create({ traceId: earlier, name: "later_reassessment", value: r.verdict, dataType: "CATEGORICAL",
+            comment: `${r.entry_id} was ${r.verdict} at ${r.new_clock} (v${r.to_version}) by trace ${traceId}.` });
+      }
+    } catch {}
+    const flushed = await flushTelemetry();
+    observability = flushed.ok
+      ? { langfuse: "exported", trace_id: traceId, trace_url: await traceUrl(traceId) }
+      : { langfuse: "degraded", reason: flushed.error, trace_id: traceId };
+  } else if (tel.enabled) {
+    observability = { langfuse: "degraded", reason: "No active trace id" };
+  }
+
+  ch.insert({
+    table: "agent_runs", format: "JSONEachRow",
+    values: [{ run_id: result.runId, session_id: opts.sessionId, match_id: opts.matchId, t: result.clock, trigger: result.trigger, model: MODEL, stop_reason: result.stopReason,
+      input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens, cache_read_tokens: result.usage.cache_read_tokens,
+      tool_calls: result.usage.tool_calls, duration_ms: result.ms, final_text: result.finalText, trace_id: result.traceId, trigger_type: triggerType,
+      langfuse_status: observability.langfuse, validation_rejections: result.validation.rejections, audit_checked: result.audit.checked, audit_traced: result.audit.traced }],
+  }).catch(() => {});
+
+  emit({ type: "done", run_id: result.runId, stop_reason: result.stopReason, usage: result.usage, final_text: result.finalText, ms: result.ms,
+    audit: result.audit, validation: { checks: result.validation.checks, rejections: result.validation.rejections }, reassessments: result.reassessments,
+    trigger_type: triggerType, observability });
+}
+
+async function investigate(
+  opts: RunOpts & { triggerType: TriggerType },
   emit: (e: AgentEvent) => void,
+  root: { update: (a: Record<string, unknown>) => unknown },
+  traceId: string,
+  scope: { queries: { ms: number; rows: number }[] },
 ) {
   const started = Date.now();
   const m = await getMatch(opts.matchId);
   const clock = Math.max(0, Math.min(opts.clock, m.end_t));
   const teams: [string, string] = [m.home_team, m.away_team];
+
+  const retrieval = startObservation("clickhouse.match-context", { input: { match_id: opts.matchId, replay_t: clock, since_t: opts.sinceT } }, { asType: "retriever" });
   const [det, ledger, names] = await Promise.all([
     detect(opts.matchId, clock),
     readLedger(opts.sessionId, opts.matchId, clock),
@@ -79,15 +167,23 @@ export async function runInvestigation(
   const fresh = det.observations.filter((o) => o.t > opts.sinceT);
   const goals = Object.fromEntries(teams.map((tm) => [tm, det.observations.filter((o) => o.category === "goal" && o.team === tm).length]));
   const open = ledger.filter((l) => l.status !== "withdrawn");
+  retrieval.update({ output: { observations_visible: det.observations.length, new_items: fresh.map((o) => o.id), open_ledger_entries: open.map((l) => `${l.entry_id} v${l.version} ${l.status}`) } }).end();
 
   const ctx: ToolContext = {
     matchId: opts.matchId, clock, teams, offsets: m.period_offsets, sessionId: opts.sessionId, runId, names,
     observations: new Map(det.observations.map((o) => [o.id, o])),
     ledger, results: new Map(), entryCounter: { n: 0 },
     onLedger: (entry) => emit({ type: "ledger", entry }),
+    traceId, validation: { checks: 0, rejections: 0, failures: [] }, reassessments: [],
   };
 
   const half2 = m.period_offsets[1];
+  const task =
+    opts.question
+      ? `The staff ask: "${opts.question}"\nCheck the premise against the data before answering; if the data does not support it, say so plainly. Investigate with the tools, record new hypotheses or recommendations only where the answer produces them, and reassess any open entry the evidence bears on.`
+      : opts.triggerType === "reassessment"
+        ? `Reassess every open ledger entry against all evidence available now. For each, test it with the tools and call reassess_entry to reinforce, revise or withdraw it. Record a new entry only if the evidence demands one.`
+        : `Investigate the new items. Decide which matter tactically, test competing explanations with the tools, record hypotheses and, where warranted, a recommendation for either team. Reassess every open entry the new evidence bears on. If nothing material has changed, say so and record nothing.`;
   const brief = [
     `## Situation`,
     `Clock: ${clockLabel(clock, m.period_offsets)} (t = ${clock.toFixed(1)} seconds of play). Data exists only up to this moment.`,
@@ -104,12 +200,14 @@ export async function runInvestigation(
     open.length ? open.map(describeEntry).join("\n") : "Empty: no hypotheses or recommendations yet.",
     ``,
     `## Task`,
-    opts.question
-      ? `The staff ask: "${opts.question}"\nCheck the premise against the data before answering; if the data does not support it, say so plainly. Investigate with the tools, record new hypotheses or recommendations only where the answer produces them, and reassess any open entry the evidence bears on.`
-      : `Investigate the new items. Decide which matter tactically, test competing explanations with the tools, record hypotheses and, where warranted, a recommendation for either team. Reassess every open entry the new evidence bears on. If nothing material has changed, say so and record nothing.`,
+    task,
   ].join("\n");
 
-  const trigger = opts.question ? `question: ${opts.question}` : `checkpoint: ${fresh.length} new items`;
+  const trigger = opts.question ? `question: ${opts.question}` : `${opts.triggerType}: ${fresh.length} new items`;
+  root.update({
+    input: { trigger_type: opts.triggerType, question: opts.question, replay_clock: clockLabel(clock, m.period_offsets), replay_t: clock, since_t: opts.sinceT, new_items: fresh.map((o) => o.id) },
+    metadata: { run_id: runId, match_id: opts.matchId, session_id: opts.sessionId, open_ledger_entries: open.map((l) => l.entry_id), model: MODEL, effort: opts.effort ?? EFFORT },
+  });
   emit({ type: "run", run_id: runId, t: clock, clock: clockLabel(clock, m.period_offsets), trigger, items: fresh.map((o) => o.id) });
 
   let seq = 0;
@@ -124,45 +222,69 @@ export async function runInvestigation(
 
   const tools = toolDefinitions(ctx);
   const messages: BetaMessageParam[] = [{ role: "user", content: brief }];
-  const usage: Usage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, tool_calls: 0, turns: 0 };
+  const usage: Usage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, tool_calls: 0, tool_errors: 0, turns: 0, clickhouse_queries: 0, clickhouse_ms: 0 };
   let finalText = "";
   let stopReason = "unknown";
+  let lastToolSummary: unknown = null;
 
   for (let turn = 1; turn <= MAX_TURNS; turn++) {
     usage.turns = turn;
     emit({ type: "turn", n: turn });
     const t0 = Date.now();
-    const stream = client.beta.messages.stream({
+    const gen = startObservation(`anthropic.messages turn ${turn}`, {
       model: MODEL,
-      max_tokens: 16000,
-      system: SYSTEM,
-      tools,
-      messages,
-      thinking: { type: "adaptive", display: "summarized" },
-      output_config: { effort: EFFORT },
-      cache_control: { type: "ephemeral" },
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
-    });
-    for await (const ev of stream) {
-      if (ev.type === "content_block_delta") {
-        if (ev.delta.type === "thinking_delta") emit({ type: "thinking", text: ev.delta.thinking });
-        else if (ev.delta.type === "text_delta") emit({ type: "text", text: ev.delta.text });
+      input: turn === 1 ? { system: "Touchline system prompt (static)", brief } : { tool_results: lastToolSummary },
+      modelParameters: { max_tokens: 16000, effort: opts.effort ?? EFFORT, thinking: "adaptive (summarized display)", fallbacks: "default" },
+    }, { asType: "generation" });
+    let msg;
+    try {
+      const stream = client.beta.messages.stream({
+        model: MODEL,
+        max_tokens: 16000,
+        system: SYSTEM,
+        tools,
+        messages,
+        thinking: { type: "adaptive", display: "summarized" },
+        output_config: { effort: opts.effort ?? EFFORT },
+        cache_control: { type: "ephemeral" },
+        betas: ["server-side-fallback-2026-07-01"],
+        fallbacks: "default",
+      });
+      let first = true;
+      for await (const ev of stream) {
+        if (ev.type === "content_block_delta") {
+          if (first) { gen.update({ completionStartTime: new Date() }); first = false; }
+          if (ev.delta.type === "thinking_delta") emit({ type: "thinking", text: ev.delta.thinking });
+          else if (ev.delta.type === "text_delta") emit({ type: "text", text: ev.delta.text });
+        }
       }
+      msg = await stream.finalMessage();
+    } catch (err) {
+      gen.update({ level: "ERROR", statusMessage: err instanceof Error ? err.message : String(err) }).end();
+      throw err;
     }
-    const msg = await stream.finalMessage();
+    const cacheRead = msg.usage.cache_read_input_tokens ?? 0;
+    const cacheWrite = msg.usage.cache_creation_input_tokens ?? 0;
     usage.input_tokens += msg.usage.input_tokens;
     usage.output_tokens += msg.usage.output_tokens;
-    usage.cache_read_tokens += msg.usage.cache_read_input_tokens ?? 0;
+    usage.cache_read_tokens += cacheRead;
+    usage.cache_write_tokens += cacheWrite;
     stopReason = msg.stop_reason ?? "unknown";
+    const toolUses = msg.content.filter((b): b is BetaToolUseBlock => b.type === "tool_use");
+    const text = msg.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
+    const thinkingSummary = msg.content.flatMap((b) => (b.type === "thinking" ? [b.thinking] : [])).join("\n");
+    gen.update({
+      output: { stop_reason: msg.stop_reason, text: text || undefined, tool_calls: toolUses.map((t) => ({ name: t.name, input: t.input })), thinking_summary: thinkingSummary || undefined },
+      usageDetails: { input: msg.usage.input_tokens, output: msg.usage.output_tokens, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheWrite },
+      metadata: { served_model: msg.model, duration_ms: Date.now() - t0 },
+      ...(msg.stop_reason === "refusal" || msg.stop_reason === "max_tokens" ? { level: "WARNING" as const, statusMessage: `stop_reason ${msg.stop_reason}` } : {}),
+    }).end();
     log("model", MODEL, { turn }, msg.content, Date.now() - t0);
 
     if (msg.stop_reason === "refusal") {
       emit({ type: "error", message: "The model declined this request." });
       break;
     }
-    const toolUses = msg.content.filter((b): b is BetaToolUseBlock => b.type === "tool_use");
-    const text = msg.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
     if (!toolUses.length) {
       finalText = text;
       break;
@@ -172,29 +294,59 @@ export async function runInvestigation(
       break;
     }
     messages.push({ role: "assistant", content: msg.content });
+    const summaries: unknown[] = [];
     const results: BetaToolResultBlockParam[] = await Promise.all(
-      toolUses.map(async (tu) => {
-        usage.tool_calls++;
-        emit({ type: "tool_call", id: tu.id, name: tu.name, input: tu.input });
-        const t1 = Date.now();
-        const r = await runTool(ctx, tu.name, tu.input);
-        const ms = Date.now() - t1;
-        emit({ type: "tool_result", id: tu.id, name: tu.name, result_id: r.resultId, is_error: r.isError, content: r.content, ms });
-        log("tool", tu.name, tu.input, r.content, ms);
-        return { type: "tool_result" as const, tool_use_id: tu.id, content: JSON.stringify(r.content), is_error: r.isError };
-      }),
+      toolUses.map((tu) =>
+        startActiveObservation(`tool.${tu.name}`, async (obs) => {
+          usage.tool_calls++;
+          emit({ type: "tool_call", id: tu.id, name: tu.name, input: tu.input });
+          obs.update({ input: tu.input });
+          const t1 = Date.now();
+          let r: Awaited<ReturnType<typeof runTool>>;
+          try {
+            r = await runTool(ctx, tu.name, tu.input);
+          } catch (err) {
+            r = { isError: true, content: { error: `Tool failed: ${err instanceof Error ? err.message : String(err)}` } };
+          }
+          const ms = Date.now() - t1;
+          if (r.isError) usage.tool_errors++;
+          obs.update({
+            output: bound(r.content),
+            metadata: { result_id: r.resultId, duration_ms: ms, is_error: r.isError },
+            ...(r.isError ? { level: "WARNING" as const, statusMessage: String((r.content as { error?: string }).error ?? "tool error") } : {}),
+          });
+          emit({ type: "tool_result", id: tu.id, name: tu.name, result_id: r.resultId, is_error: r.isError, content: r.content, ms });
+          log("tool", tu.name, tu.input, r.content, ms);
+          summaries.push({ tool: tu.name, result_id: r.resultId, is_error: r.isError, preview: bound(r.content, 400) });
+          return { type: "tool_result" as const, tool_use_id: tu.id, content: JSON.stringify(r.content), is_error: r.isError };
+        }, { asType: "tool" }),
+      ),
     );
+    lastToolSummary = summaries;
     messages.push({ role: "user", content: results });
   }
 
-  const ms = Date.now() - started;
-  ch.insert({
-    table: "agent_runs", format: "JSONEachRow",
-    values: [{ run_id: runId, session_id: opts.sessionId, match_id: opts.matchId, t: clock, trigger, model: MODEL, stop_reason: stopReason,
-      input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, cache_read_tokens: usage.cache_read_tokens,
-      tool_calls: usage.tool_calls, duration_ms: ms, final_text: finalText }],
-  }).catch(() => {});
   const audit = auditNumbers(ctx, finalText);
+  startObservation("briefing", {
+    input: { audit_scope: "all tool results and observations visible in this run" },
+    output: { briefing: finalText, numeric_audit: audit },
+    level: audit.unverified.length ? "WARNING" : "DEFAULT",
+    statusMessage: audit.unverified.length ? `Unverified numbers: ${audit.unverified.join(", ")}` : `${audit.traced}/${audit.checked} numbers traced`,
+    metadata: { note: "Limited numerical evidence check, not factual validation." },
+  }, { asType: "span" }).end();
   log("audit", "briefing_numbers", null, audit);
-  emit({ type: "done", run_id: runId, stop_reason: stopReason, usage, final_text: finalText, ms, audit });
+
+  usage.clickhouse_queries = scope.queries.length;
+  usage.clickhouse_ms = scope.queries.reduce((a, q) => a + q.ms, 0);
+  const ms = Date.now() - started;
+  const ledgerChanges = [...ctx.results.keys()].filter((k) => k.startsWith("entry:")).map((k) => k.slice(6));
+  root.update({
+    output: { status: stopReason === "end_turn" ? "completed" : stopReason, briefing: finalText, new_entries: ledgerChanges, reassessments: ctx.reassessments, numeric_audit: audit,
+      evidence_guard: { checks: ctx.validation.checks, rejections: ctx.validation.rejections, failures: ctx.validation.failures } },
+    metadata: { duration_ms: ms, turns: usage.turns, tool_calls: usage.tool_calls, tool_errors: usage.tool_errors, clickhouse_queries: usage.clickhouse_queries, clickhouse_ms: usage.clickhouse_ms,
+      reassessed_entries: ctx.reassessments.map((r) => r.entry_id), preceding_runs: [...new Set(ctx.reassessments.map((r) => r.previous_run_id))],
+      preceding_traces: [...new Set(ctx.reassessments.map((r) => r.previous_trace_id).filter(Boolean))] },
+    ...(stopReason !== "end_turn" ? { level: "WARNING" as const, statusMessage: `stop_reason ${stopReason}` } : {}),
+  });
+  return { runId, traceId, clock, trigger, stopReason, usage, finalText, ms, audit, validation: ctx.validation, reassessments: ctx.reassessments };
 }

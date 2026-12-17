@@ -1,7 +1,13 @@
 # Touchline
 
 **Every decision deserves a second look.** Autonomous football tactical intelligence: football's tactical VAR.
-Built for Anthropic's "Ask the Cottage" challenge, Cottage Clásico '26 hack night, Craven Cottage, 17 Dec 2026. Pens down 17:45 GMT; submit one link (repo or live URL); 2-minute live demo.
+Built for Anthropic's "Ask the Cottage" challenge, Cottage Clásico '26 hack night, Craven Cottage, 17 Dec 2026. **Revised deadline 18:00 GMT** (keep the last 25 minutes for rehearsal and submission); submit one link; 2-minute live demo. Also targeting the cross-challenge ClickHouse and Langfuse awards.
+
+## Sponsor roles (mandatory, each must do real work)
+
+- **Anthropic: intelligence.** Claude investigates, records and reassesses through real tool calls.
+- **ClickHouse: analytical memory.** Events, freeze frames, clock-bounded metrics, the decision ledger and the agent trace all live in ClickHouse; the UI shows real counts, query activity and the ClickHouse result behind each piece of evidence.
+- **Langfuse: accountability.** Every investigation is a Langfuse trace (agent → generations, tools, ClickHouse retrievals, number-guard checks, ledger writes), grouped by session, with reassessments linked to the original assessment. Observability must degrade gracefully and never break an investigation.
 
 ## Product
 
@@ -31,8 +37,8 @@ Surfaces: chronological event stream / replay clock, pitch visualisations backed
 
 - Next.js App Router + TypeScript + Tailwind + shadcn/ui. One app, no separate backend.
 - Anthropic TypeScript SDK (`@anthropic-ai/sdk`), Messages API with a manual tool-use loop in a route handler, streamed to the UI over SSE. Model `claude-opus-5-5`, adaptive thinking (it can't be turned off on this model). Forced `tool_choice` (`any`/`tool`) returns a 400 on Opus 5.5: use `auto`.
-- ClickHouse (`@clickhouse/client`) for events, rolling-window metrics and the ledger.
-- Langfuse for tracing if time permits.
+- ClickHouse (`@clickhouse/client`) for events, rolling-window metrics, the ledger and the agent trace. Local Docker is the tested setup (ClickHouse Cloud was not provided; the user is confirming eligibility with the organisers).
+- Langfuse (`@langfuse/tracing` + `@langfuse/otel`, OpenTelemetry) for investigation traces and scores. Keys in `.env.local` only; never sent to the browser.
 - Data: StatsBomb open data (events, lineups, 360 freeze frames). Non-commercial research licence: credit StatsBomb in the UI.
 
 ## Conventions

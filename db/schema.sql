@@ -172,3 +172,12 @@ CREATE TABLE IF NOT EXISTS touchline.agent_runs
 )
 ENGINE = MergeTree
 ORDER BY (session_id, created_at);
+
+-- Langfuse accountability links (added for checkpoint 2).
+ALTER TABLE touchline.ledger ADD COLUMN IF NOT EXISTS trace_id String DEFAULT '';
+ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS trace_id String DEFAULT '';
+ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS trigger_type LowCardinality(String) DEFAULT '';
+ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS langfuse_status String DEFAULT '';
+ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS validation_rejections UInt16 DEFAULT 0;
+ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS audit_checked UInt16 DEFAULT 0;
+ALTER TABLE touchline.agent_runs ADD COLUMN IF NOT EXISTS audit_traced UInt16 DEFAULT 0;

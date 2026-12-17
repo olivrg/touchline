@@ -29,6 +29,7 @@ export type LedgerVersion = {
   statement: string;
   confidence: string;
   payload: LedgerPayload;
+  trace_id: string;
   created_at: string;
 };
 
@@ -39,7 +40,7 @@ type Row = Omit<LedgerVersion, "payload"> & { payload: string };
 /** All entries for a session, as visible at replay time `clock` (versions written later are hidden). */
 export async function readLedger(sessionId: string, matchId: number, clock: number): Promise<LedgerEntry[]> {
   const rows = await query<Row>(
-    `SELECT entry_id, version, run_id, t, clock, kind, status, team, title, statement, confidence, payload, toString(created_at) AS created_at
+    `SELECT entry_id, version, run_id, t, clock, kind, status, team, title, statement, confidence, payload, trace_id, toString(created_at) AS created_at
      FROM ledger
      WHERE session_id = {s:String} AND match_id = {m:UInt32} AND t <= {clock:Float64}
      ORDER BY entry_id, version`,

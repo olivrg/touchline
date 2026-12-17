@@ -2,6 +2,7 @@
 import "server-only";
 import { z } from "zod";
 import type { BetaTool } from "@anthropic-ai/sdk/resources/beta/messages/messages";
+import { startObservation } from "@langfuse/tracing";
 import { query } from "./clickhouse";
 import { windowMetrics } from "./metrics";
 import { clockLabel } from "./match";
@@ -26,7 +27,52 @@ export type ToolContext = {
   results: Map<string, { tool: string; result: unknown }>;
   onLedger: (entry: LedgerVersion) => void;
   entryCounter: { n: number };
+  traceId: string;
+  validation: { checks: number; rejections: number; failures: { tool: string; reason: string }[] };
+  reassessments: Reassessment[];
 };
+
+export type Reassessment = {
+  entry_id: string; verdict: string; from_version: number; to_version: number;
+  original_run_id: string; original_trace_id: string; original_clock: string; original_t: number;
+  previous_run_id: string; previous_trace_id: string; previous_clock: string; previous_t: number;
+  new_clock: string; new_t: number;
+};
+
+const NOTE = "Limited numerical evidence check: each number must appear in a cited tool result. It does not verify that the claim is correct.";
+
+/** Evidence guard with a Langfuse guardrail observation. Throws ToolError on rejection. */
+function guard(ctx: ToolContext, tool: string, refs: string[], texts: string[]) {
+  ctx.validation.checks++;
+  let reason: string | undefined;
+  let bad: string[] = [];
+  const unknown = refs.filter((r) => !ctx.results.has(r) && !ctx.observations.has(r));
+  if (unknown.length) reason = `Unknown evidence refs: ${unknown.join(", ")}. Cite result_ids from this investigation (R1, R2, ...) or observation ids given in the brief.`;
+  else {
+    bad = unverified(texts, refs, ctx);
+    if (bad.length) reason = `These numbers do not appear in any cited result: ${bad.join(", ")}. Cite the result that contains them, or remove them. Do not compute new numbers yourself.`;
+  }
+  startObservation("evidence-number-guard", {
+    input: { tool, cited_refs: refs },
+    output: { passed: !reason, unknown_refs: unknown, unverified_numbers: bad },
+    level: reason ? "WARNING" : "DEFAULT",
+    statusMessage: reason ? `Rejected: ${reason}` : "Passed",
+    metadata: { note: NOTE },
+  }, { asType: "guardrail" }).end();
+  if (reason) {
+    ctx.validation.rejections++;
+    ctx.validation.failures.push({ tool, reason });
+    throw new ToolError(reason);
+  }
+}
+
+function ledgerSpan(ctx: ToolContext, v: Omit<LedgerVersion, "created_at">, extra: Record<string, unknown> = {}) {
+  startObservation("ledger.write", {
+    input: { entry_id: v.entry_id, version: v.version, kind: v.kind, status: v.status, team: v.team, title: v.title, statement: v.statement, confidence: v.confidence },
+    output: { stored: "clickhouse touchline.ledger (append-only)", entry_id: v.entry_id, version: v.version },
+    metadata: { clock: v.clock, t: v.t, run_id: v.run_id, ...extra },
+  }, { asType: "span" }).end();
+}
 
 export class ToolError extends Error {}
 
@@ -317,11 +363,6 @@ function unverified(texts: string[], refs: string[], ctx: ToolContext) {
   return [...new Set(bad)];
 }
 
-function checkRefs(refs: string[], ctx: ToolContext) {
-  const unknown = refs.filter((r) => !ctx.results.has(r) && !ctx.observations.has(r));
-  if (unknown.length)
-    throw new ToolError(`Unknown evidence refs: ${unknown.join(", ")}. Cite result_ids from this investigation (R1, R2, ...) or observation ids given in the brief.`);
-}
 
 // ---------- ledger tools ----------
 
@@ -353,10 +394,8 @@ async function recordEntry(ctx: ToolContext, e: z.infer<typeof RecordEntry>) {
   if (e.kind === "hypothesis" && !e.alternatives?.length) throw new ToolError("A hypothesis needs at least one competing explanation in `alternatives`, tested against the data.");
   if (e.kind === "recommendation" && !e.trade_offs?.length) throw new ToolError("A recommendation needs at least one trade-off.");
   const refs = [...e.evidence.map((x) => x.ref), ...(e.alternatives ?? []).flatMap((a) => (a.ref ? [a.ref] : []))];
-  checkRefs(refs, ctx);
   const texts = [e.title, e.statement, ...e.evidence.map((x) => x.claim), ...(e.alternatives ?? []).flatMap((a) => [a.hypothesis, a.reason]), ...(e.trade_offs ?? [])];
-  const bad = unverified(texts, refs, ctx);
-  if (bad.length) throw new ToolError(`These numbers do not appear in any cited result: ${bad.join(", ")}. Cite the result that contains them, or remove them. Do not compute new numbers yourself.`);
+  guard(ctx, "record_entry", refs, texts);
   if (e.supports_entry_id && !ctx.ledger.some((l) => l.entry_id === e.supports_entry_id) && !ctx.results.has(`entry:${e.supports_entry_id}`))
     throw new ToolError(`supports_entry_id ${e.supports_entry_id} is not a visible ledger entry.`);
   const entryId = `L-${ctx.runId.slice(-4)}-${++ctx.entryCounter.n}`;
@@ -367,8 +406,10 @@ async function recordEntry(ctx: ToolContext, e: z.infer<typeof RecordEntry>) {
   const v: Omit<LedgerVersion, "created_at"> = {
     entry_id: entryId, version: 1, run_id: ctx.runId, t: ctx.clock, clock: clockLabel(ctx.clock, ctx.offsets),
     kind: e.kind, status: "active", team: e.team, title: e.title, statement: e.statement, confidence: e.confidence, payload,
+    trace_id: ctx.traceId,
   };
   await writeLedger(ctx.sessionId, ctx.matchId, v);
+  ledgerSpan(ctx, v, { operation: "create" });
   ctx.results.set(`entry:${entryId}`, { tool: "record_entry", result: v });
   ctx.onLedger({ ...v, created_at: new Date().toISOString() });
   return { entry_id: entryId, version: 1, status: "active" };
@@ -388,10 +429,7 @@ async function reassessEntry(ctx: ToolContext, e: z.infer<typeof ReassessEntry>)
   if (!entry) throw new ToolError(`No visible ledger entry ${e.entry_id}. Only entries from earlier investigations can be reassessed.`);
   if (entry.status === "withdrawn") throw new ToolError(`${e.entry_id} is already withdrawn.`);
   if (e.verdict === "revised" && !e.revised_statement) throw new ToolError("verdict 'revised' needs revised_statement.");
-  const refs = e.evidence.map((x) => x.ref);
-  checkRefs(refs, ctx);
-  const bad = unverified([e.reason, e.revised_statement ?? "", ...e.evidence.map((x) => x.claim)], refs, ctx);
-  if (bad.length) throw new ToolError(`These numbers do not appear in any cited result: ${bad.join(", ")}. Cite the result that contains them, or remove them.`);
+  guard(ctx, "reassess_entry", e.evidence.map((x) => x.ref), [e.reason, e.revised_statement ?? "", ...e.evidence.map((x) => x.claim)]);
   const v: Omit<LedgerVersion, "created_at"> = {
     entry_id: entry.entry_id, version: entry.version + 1, run_id: ctx.runId, t: ctx.clock, clock: clockLabel(ctx.clock, ctx.offsets),
     kind: entry.kind, status: e.verdict, team: entry.team, title: entry.title,
@@ -400,10 +438,22 @@ async function reassessEntry(ctx: ToolContext, e: z.infer<typeof ReassessEntry>)
       ...entry.payload, evidence: e.evidence, reason: e.reason,
       previous_statement: e.verdict === "revised" ? entry.statement : undefined,
     },
+    trace_id: ctx.traceId,
   };
   await writeLedger(ctx.sessionId, ctx.matchId, v);
+  const first = entry.history[0];
+  const prev = entry.history[entry.history.length - 1];
+  const link: Reassessment = {
+    entry_id: entry.entry_id, verdict: e.verdict, from_version: prev.version, to_version: v.version,
+    original_run_id: first.run_id, original_trace_id: first.trace_id ?? "", original_clock: first.clock, original_t: first.t,
+    previous_run_id: prev.run_id, previous_trace_id: prev.trace_id ?? "", previous_clock: prev.clock, previous_t: prev.t,
+    new_clock: v.clock, new_t: v.t,
+  };
+  ctx.reassessments.push(link);
+  ledgerSpan(ctx, v, { operation: "reassess", ...link });
   entry.status = e.verdict; // so a second reassessment in the same run sees the new state
   entry.version = v.version;
+  entry.history.push({ ...v, created_at: new Date().toISOString() });
   ctx.onLedger({ ...v, created_at: new Date().toISOString() });
   return { entry_id: entry.entry_id, version: v.version, status: e.verdict };
 }

@@ -1,4 +1,4 @@
-import { runInvestigation, type AgentEvent } from "@/lib/agent";
+import { runInvestigation, type AgentEvent, type TriggerType } from "@/lib/agent";
 import { DEFAULT_MATCH_ID } from "@/lib/match";
 
 export const maxDuration = 300;
@@ -12,6 +12,8 @@ export async function POST(request: Request) {
     sessionId: String(body.session_id ?? "default"),
     sinceT: Number(body.since_t ?? -1),
     question: typeof body.question === "string" && body.question.trim() ? body.question.trim().slice(0, 500) : undefined,
+    triggerType: (["autonomous", "manual", "reassessment"].includes(body.trigger_type) ? body.trigger_type : "autonomous") as TriggerType,
+    effort: body.effort === "low" ? ("low" as const) : undefined,
   };
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
