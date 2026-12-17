@@ -13,7 +13,7 @@ Demo match: **UEFA Euro 2024 Final, Spain 2–1 England** (StatsBomb `match_id 3
 | 3. Agent (Investigate, Recommend, Reassess) | Done |
 | 4. Command centre UI | **Working** (16:35): replay, autonomous mode, live trace, ledger with history, evidence pitch, ask box, observability, ClickHouse Inspector |
 | 5. Ship | Pushed to GitHub at each checkpoint; final submission by Oli |
-| E. Langfuse accountability (P0) | **Tracing and deterministic scores verified via the Langfuse API.** LLM-as-a-judge evaluators and alerts: configured by Oli in the dashboard; judge-score arrival to be verified |
+| E. Langfuse accountability (P0) | Tracing and deterministic scores verified. **LLM-as-a-judge evaluators created via the Langfuse API and producing scores** (several 0 scores lack reasoning and need checking in the evaluator logs). **Alerts: no public API; manual dashboard setup** |
 | F. ClickHouse showcase (P0) | **Working**: refreshable materialised view + Tactical Momentum chart, native JSON explorer, Inspector (counts, `system.query_log`, MV status), evidence drill-down, 360 freeze frames. Cloud not provided; local Docker |
 | G. Sponsor demonstration | Rehearsed in a fresh session (17:14); two-minute script in `DEMO.md`; submission text in `SUBMISSION.md` |
 
@@ -125,6 +125,14 @@ Key files: `src/lib/{metrics,detect,tools,agent,ledger,match,clickhouse}.ts`, `s
 - **Credentials:** the `ant` sign-in token expires at 23:36 GMT; a deployed URL would need `ANTHROPIC_API_KEY`.
 - `pnpm-workspace.yaml` contains a pnpm 11 `allowBuilds` placeholder for esbuild; a fresh `pnpm install` may prompt to approve it.
 - Only one match is loaded; ingest accepts other StatsBomb matches, but detector thresholds would need retuning.
+
+## Langfuse LLM-as-a-judge (17:27)
+
+- LLM connection: Anthropic (added by Oli), visible via `GET /api/public/llm-connections`.
+- Created via the public API with `scripts/langfuse-evaluators.py` (idempotent by name; no evaluators or rules existed before): `evidence_faithfulness` and `causal_discipline` (observation rules on `ledger.write`), `reassessment_quality` (rule on `reassessment`), NUMERIC 0–1, model `claude-sonnet-5-5`, mapping `{{input}}`/`{{output}}` to the observation input (cited evidence with ClickHouse excerpts, earlier assessment) and output (the entry or verdict). All rules enabled, sampling 100%.
+- Langfuse has **no public API to run evaluators on existing observations**; rules score new observations. A fresh Fast sequence in session `demo-judged-1` ([20:00](https://cloud.langfuse.com/project/cmxrsf5y40285ad0jr7rcvkgp/traces/b938cc5696d14990bef77b22128d6875), [25:00 reassessment](https://cloud.langfuse.com/project/cmxrsf5y40285ad0jr7rcvkgp/traces/51bb1f2119f47db0871ab19e82f06a38)) produced genuine `EVAL` scores within a minute: `causal_discipline` 0.72 (with reasoning: hypothesis framing good, but "a decision" implies intent event data cannot show), `reassessment_quality` 0.55, and `evidence_faithfulness` 0 / `causal_discipline` 0 on several observations **with no reasoning returned**. Those zeros may be failed or degenerate evaluations; they have not been diagnosed (evaluator execution logs are only visible in the dashboard) and should not be presented as quality verdicts.
+- Touchline's Agent Quality panel reads these scores through `/api/quality` (verified: returns the `EVAL` scores for the 25:00 trace).
+- Alerts: the OpenAPI spec has no alert/monitor endpoints, so alerts require manual dashboard setup (steps in DEMO.md). Not verified as configured.
 
 ## Final verification (17:20)
 

@@ -25,8 +25,15 @@ Uses the pre-run session `demo-final-1`, recorded at 17:14 in Fast mode from kic
 3. **0:25 Investigate and record.** Ledger: hypothesis `L-799e-1` written at 20:00 with tested alternatives and monitoring criteria. Click an evidence chip: the pitch draws the ClickHouse result, and the panel separates *Claude's interpretation* from *deterministic data*.
 4. **0:45 Reassess.** Jump to **40:00**. The same entry shows v2 **reinforced** at 25:00 and v3 **withdrawn** at 35:00, each with its reason and its own trace link. Tactical Momentum (materialised view) shows the field-tilt swings with markers where Claude stepped in.
 5. **1:05 Live.** Ask: *"Why has England's press taken over the game?"* Fast mode answers in about 20 s with live tool calls; Claude checks the premise against the data. While it runs, open the **ClickHouse Inspector**: row counts, `system.query_log` timings, materialised-view refresh status, and the native-JSON event explorer with its SQL.
-6. **1:35 Langfuse.** Click **Inspect investigation trace ↗** (or a ledger version's trace link): agent tree, generations with tokens and cost, tool calls, ClickHouse retrievals, evidence checks, ledger writes, and scores. The Agent Quality panel shows numerical_traceability, evidence_reference_validity, temporal_integrity, validation_rejections and tool_success_rate for the live run.
+6. **1:35 Langfuse.** (Judge scores for the live run appear in the Agent Quality panel about a minute later.) Click **Inspect investigation trace ↗** (or a ledger version's trace link): agent tree, generations with tokens and cost, tool calls, ClickHouse retrievals, evidence checks, ledger writes, and scores. The Agent Quality panel shows numerical_traceability, evidence_reference_validity, temporal_integrity, validation_rejections and tool_success_rate for the live run.
 7. **1:55 Close.** "Anthropic thinks, ClickHouse remembers, Langfuse keeps it honest."
+
+## Alerts (manual, Langfuse dashboard)
+
+Langfuse alerts have no public API. In Langfuse: **Alerts → New Alert** (Hobby plan allows 2):
+1. *Temporal integrity:* Data source **Scores (numeric)**, filter score name = `temporal_integrity`, metric **avg**, operator **<**, threshold **1**, window **1 hour** → Save.
+2. *Investigation latency:* Data source **Observations**, filter observation name = `touchline.investigation`, metric **p95 latency**, operator **>**, threshold **45000** ms, window **1 hour** → Save.
+(On a paid plan add `numerical_traceability` avg < 1, `evidence_faithfulness` avg < 0.8 and `reassessment_quality` avg < 0.8, window 1 day.)
 
 ## Verified results
 
@@ -40,7 +47,8 @@ Uses the pre-run session `demo-final-1`, recorded at 17:14 in Fast mode from kic
 
 - Numerical checks are limited: they confirm each number appears in a cited ClickHouse result, not that the claim is correct.
 - The number guard rejected ledger writes with uncited numbers in early untraced runs (and the agent corrected them); none of the 10 Langfuse-traced runs triggered a rejection, so guard warnings have not yet been observed in Langfuse.
-- LLM-as-a-judge scores and alerts depend on the Langfuse dashboard configuration; see IMPLEMENTATION.md for their verification status.
+- LLM-as-a-judge: three evaluators (`evidence_faithfulness`, `causal_discipline`, `reassessment_quality`) were created via the Langfuse API and produce genuine scores on new runs within about a minute (e.g. [25:00 reassessment trace](https://cloud.langfuse.com/project/cmxrsf5y40285ad0jr7rcvkgp/traces/51bb1f2119f47db0871ab19e82f06a38): reassessment_quality 0.55). Several scores came back as 0 with no reasoning and have not been diagnosed: show the evaluator and its reasoned scores, not the zeros, as quality evidence.
+- Alerts are configured manually in the Langfuse dashboard (no public API); only claim alerts that are visible as active there.
 - The model may know how this real match ended; the prompt forbids using that knowledge but cannot guarantee it.
 - Event data only: no tracking, fitness or injury data. Detector thresholds were tuned on this match.
 - Local prototype: no authentication, sessions chosen by the browser. Not for public deployment (see README).
